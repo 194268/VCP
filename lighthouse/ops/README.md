@@ -30,6 +30,8 @@
 | `evidence_20261214\` | 12-14 留档：`wd275\`（v2.7.5 回归输出 `test_out.txt`、对 v2.7.4 的逐行差异 `diff_vs_live.txt`、改刀演练与写盘输出 `apply_out.txt`、术后 `-SelfTest` 输出 `post_selftest_out.txt`、v2.7.4 落地静音回归台对 v2.7.5 候选的输出 `regr274\test_out.txt`、落账脚本 `ledger_msg_v275.ps1` 与其结果 `ledger_append_result.txt`、核对记录册格式用的几份只含标题 / 行号的转储）；已做密钥扫描，不含任何 token / 密钥 | 留档证据 |
 | `sandbox\wd275\` | v2.7.5 的候选文件 `dsh_watchdog.ps1`（与线上逐字节相同，回归台默认测的就是它）、拼装它的零件 `parts\`（`idleblock_fn.txt` / `section6.txt` / `changelog.txt`）与拼装脚本 `build_candidate.ps1` | 工作副本 |
 | `README.md` | 本文件 | 文档 |
+| —— 以下不在本目录，但与本目录强相关 —— | | |
+| `D:\VCP\.git` → `github.com/194268/VCP` | 整个 `D:\VCP` 源码层的私有仓库（见 §5 12-15 条）；本目录只有脚本与 README 被收录到 `lighthouse/ops/` | 私有仓库 |
 
 ---
 
@@ -145,7 +147,7 @@ schtasks /create /tn SK-Ops-DailyReconcile /sc daily /st 23:50 /tr "powershell.e
 
 ---
 
-## 5. 2026-12-08 ~ 12-14 变更记录
+## 5. 2026-12-08 ~ 12-15 变更记录
 
 - **归档**到 `D:\VCP\archive\20261208_stale_scripts\`：`webui_restart_dispatch.ps1`、`restart_min.ps1`、`dsh_watchdog_v261.ps1`。
   依据：`schtasks /query /fo LIST /v | findstr /i "dsh_watchdog webui_restart restart_min"` 只命中 `SK-DSH-Watchdog` → `dsh_watchdog_silent.vbs` → `dsh_watchdog.ps1`；`D:\VCP` 脚本与 `VCPToolBox` 配置中无对这三个文件的路径引用。移动后 SHA-256 一致。需要时原样移回即可。
@@ -279,6 +281,12 @@ schtasks /create /tn SK-Ops-DailyReconcile /sc daily /st 23:50 /tr "powershell.e
   - 调参 / 回滚：旋钮 `$IDLE_HOURS`（首阈 12 h）/ `$IDLE_LIVE_MIN`（信号静止宽限 15 分钟）/ `$IDLE_CLEAN_HOURS`（日报间隔 48 h，0 = 永不），下一次轮换生效。回滚 = 把 `.bak-20261214-pre-v2.7.5` 原样拷回 `dsh_watchdog.ps1`（同样等轮换生效；不要为此重启实例——强杀会触发 UNCLEAN 出生铃）。
   - 副作用 / 边界：多出三种日志行 `SESSION_IDLE_QUIET` / `SESSION_IDLE_INHERIT` / `SESSION_ACTIVE … (idle was quiet, log only)`，`SESSION_IDLE:` 行在 `idle=N.Nh` 之后多了 ` blocked(原因)` 后缀（前缀格式不变）；48 小时日报只是 info 级，铃文里写明无需排查。真卡死但 projcache 还在被写的会话（例如后台任务持续写记录）最多晚 `$IDLE_LIVE_MIN` 才响。
   - 另发现（未改，待守岸人定夺，见 §6 第 17 条）：`Get-Gate` 读的是 `row.userQuestions.val.active`，而 projcache ver 7 的实际路径是 `row.userQuestions.val.questions.active`——UQ 钟在 ver 7 下实际失效；本次 `Get-IdleBlock` 读的是 ver 7 的实际路径。
+- **2026-12-15 20:20 源码层上 GitHub**（台账 #19）。仓库 `194268/VCP`（私有，`main` = `cdfe094`，131 文件 / 2.5 MB），根目录 `D:\VCP\.git`。
+  - 布局：`lighthouse/`（灯塔 v2.7.5 + 本目录 `ops/` 的脚本与 README，`evidence_*` / `sandbox` / `reconcile` / `*.bak-*` 不收）、`dsh-deploy/`、`mcp_gateway/`、`shorekeeper-web/`、`patches/`、`docs/`。
+  - `.gitignore` 是**白名单**：先 `/*` 全忽略再 `!/` 放行 7 个目录；任何凭据 / 会话 / 日志 / 个人日记 / 运行数据默认进不来，已对暂存区逐条核对（`config.env` / `.env` / `code.bin` / `token.txt` / `node_modules` / `sessions` / `AppData` 全为 0）。
+  - `.gitattributes`：`lighthouse/dsh_watchdog.ps1` 与 `dsh_watchdog_silent.vbs` 标 `-text` 按字节存取——否则 `text eol=crlf` 会在入库时把 CRLF 归一成 LF，SHA-256 就对不上。已做克隆回读：与线上 `062B7C5D…CBD59` 逐字节一致。
+  - VCPToolBox / VCPChat **没有**塞进本仓库（上游资源 1.2 GB，自写部分 < 5 MB）：改为 fork（`194268/VCPToolBox`、`194268/VCPChat`，继承上游公开可见），本地改动分别推到 `syc` 分支（`ec85f69` / `0af605f`）；本仓库 `patches/` 另存一份等价 diff。`syc` 提交已剔除 `Plugin/UserAuth/code.bin`、`VCPAsyncResults/`、`file/document/AgentTask/`、各 `*_state.json`。
+  - 以后灯塔改版落账后，记得 `git -C D:\VCP add lighthouse/dsh_watchdog.ps1 && git commit && git push`（克隆后用 `Get-FileHash` 对台账里的 SHA-256 即可验真）。
 
 ---
 
