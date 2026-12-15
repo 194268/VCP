@@ -1,0 +1,25 @@
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.cmd text eol=crlf
+*.vbs text eol=crlf
+*.bat text eol=crlf
+*.srt text eol=crlf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.exe binary
+*.dll binary
+*.node binary
+*.db binary
+*.sqlite binary
+
+# ops-critical scripts are SHA-256 pinned against the live file: store bytes verbatim
+lighthouse/dsh_watchdog.ps1 -text
+lighthouse/dsh_watchdog_silent.vbs -text
+

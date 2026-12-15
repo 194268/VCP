@@ -1,0 +1,13 @@
+# mira_bilibili — bundle patch（本航次补写：0.3.0 未随包发布 bundle 声明，形态镜像 mira_account）
+#
+# 条目 id/name 必须与包名一致；配置与状态写 $DSH_HOME/mira_config/mira_bilibili/，
+# 凭据永不写在这里（账号池/凭据归 mira_account 管）。
+# autoStart:false = 只注册工具，不登录、不起轮询、不连直播间（零 B 站请求的排障/自检形态，
+# 见 lib/index.js startup() 的短路分支）；accountId 为惰性必填（工具真正要用时才校验）。
+- insert:
+    - id: mira_bilibili
+      name: mira_bilibili
+      config:
+        schemaVersion: 2
+        accountId: ''
+        autoStart: false

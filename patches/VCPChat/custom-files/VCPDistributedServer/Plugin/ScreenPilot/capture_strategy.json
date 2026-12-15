@@ -1,0 +1,7 @@
+{
+  "electron.exe": {
+    "method": "gdi",
+    "learned_at": "2026-09-01 22:17:11",
+    "reason": "GDI 截图正常"
+  }
+}

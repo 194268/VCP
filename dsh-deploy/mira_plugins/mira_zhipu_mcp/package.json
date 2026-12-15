@@ -1,0 +1,28 @@
+{
+  "name": "mira_zhipu_mcp",
+  "version": "1.0.0",
+  "description": "DSH 侧智谱 GLM Coding Plan 官方 MCP 接入：bundle patch 自动挂载 4 个 @deepseek-ai/dsh-mcp-client（联网搜索/网页读取/ZRead 三个 Remote + 视觉 stdio），本体挂钩 tools/pre-execute（本地闸门：单任务/小时/天上限、月余量保底，超限 deny 不发请求）与 tools/post-execute（写入与 VCP 共享的账本 D:\\VCP\\mcp_gateway\\ledger.jsonl，来源 DSH），并注册 zhipu_quota/zhipu_ledger/zhipu_stats 三个零额度自查工具。Key 只从进程环境变量读，日志/账本屏蔽，不伪造额度。",
+  "type": "module",
+  "main": "lib/index.js",
+  "files": [
+    "lib",
+    "cordis.patch.yml"
+  ],
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "cordis",
+    "plugin",
+    "zhipu",
+    "glm",
+    "mcp",
+    "budget",
+    "ledger"
+  ],
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

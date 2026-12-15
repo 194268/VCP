@@ -1,0 +1,12 @@
+{
+    "port":  7777,
+    "host":  "0.0.0.0",
+    "token":  "",
+    "agentId":  "_Agent_REPLACE_WITH_YOURS",
+    "topicId":  "default",
+    "historyFile":  "",
+    "vcpchatDir":  "D:/VCP/VCPChat",
+    "imgPort":  6005,
+    "followVcpTopic":  true,
+    "glmTokenPath":  "D:/VCP/glm_usage/token.txt"
+}

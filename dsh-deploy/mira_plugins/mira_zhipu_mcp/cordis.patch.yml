@@ -1,0 +1,56 @@
+# mira_zhipu_mcp — bundle patch（装上即用）
+#
+# 本层同时挂载：
+#   1. mira_zhipu_mcp 本体（账本 + 闸门 waterfall 挂钩 + 3 个零额度自查工具）
+#   2. 四个 @deepseek-ai/dsh-mcp-client 行：智谱官方 Remote MCP ×3 + 视觉 stdio ×1
+#
+# Key 纪律：鉴权 Key 唯一存放点 D:\VCP\mcp_gateway\.env，由 dsh.cmd 启动时注入进程环境变量
+# ZHIPU_MCP_API_KEY；本文件只通过 !!js 读环境变量，绝不写明文。
+# 月度 MCP 额度：联网搜索/网页读取/ZRead 每次真实调用计 1 次（共 100 次/月池）；
+# 视觉 MCP 走 Token 计费，不在次数池。闸门与账本由 mira_zhipu_mcp 统一承担（与 VCP 侧共享）。
+- insert:
+    - id: mcp-zhipu-search
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: zhipu_search
+        transport: streamable-http
+        url: https://open.bigmodel.cn/api/mcp/web_search_prime/mcp
+        headers:
+          Authorization: !!js "`Bearer ${process.env.ZHIPU_MCP_API_KEY || ''}`"
+        toolCallTimeoutMs: 60000
+        failOnStartupError: false
+    - id: mcp-zhipu-reader
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: zhipu_reader
+        transport: streamable-http
+        url: https://open.bigmodel.cn/api/mcp/web_reader/mcp
+        headers:
+          Authorization: !!js "`Bearer ${process.env.ZHIPU_MCP_API_KEY || ''}`"
+        toolCallTimeoutMs: 90000
+        failOnStartupError: false
+    - id: mcp-zhipu-zread
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: zhipu_zread
+        transport: streamable-http
+        url: https://open.bigmodel.cn/api/mcp/zread/mcp
+        headers:
+          Authorization: !!js "`Bearer ${process.env.ZHIPU_MCP_API_KEY || ''}`"
+        toolCallTimeoutMs: 60000
+        failOnStartupError: false
+    - id: mcp-zhipu-vision
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: zhipu_vision
+        transport: stdio
+        command: npx.cmd
+        args: ['-y', '@z_ai/mcp-server@latest']
+        env:
+          Z_AI_API_KEY: !!js "process.env.ZHIPU_MCP_API_KEY || ''"
+          Z_AI_MODE: ZHIPU
+        toolCallTimeoutMs: 120000
+        failOnStartupError: false
+    - id: mira_zhipu_mcp
+      name: mira_zhipu_mcp
+      config: {}

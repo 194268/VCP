@@ -1,0 +1,144 @@
+# =============================================================================
+# D:\VCP monorepo .gitignore  —  "allow-list" strategy
+# Rule 1: ignore EVERYTHING at the D:\VCP root.
+# Rule 2: un-ignore the few project folders we want to track.
+# Rule 3: inside those folders, re-ignore secrets / runtime data / caches.
+#
+# Why allow-list: D:\VCP is a live production root. It contains credentials,
+# session stores, browser profiles and personal diaries. A deny-list .gitignore
+# WILL leak something eventually; an allow-list cannot.
+# =============================================================================
+
+# --- Rule 1: root is a closed door -----------------------------------------
+/*
+!/.gitignore
+!/.gitattributes
+!/README.md
+!/docs/
+!/lighthouse/
+!/dsh-deploy/
+!/mcp_gateway/
+!/shorekeeper-web/
+!/patches/
+
+# VCPToolBox / VCPChat / ShorekeeperApp are SEPARATE repositories on GitHub
+# (194268/VCPToolBox, 194268/VCPChat are forks of lioensky; ShorekeeperApp is
+# standalone). They live here as nested checkouts and must never be added to
+# this repo. What this repo keeps instead is patches/<name>/ (diff vs upstream
+# + your own untracked files), which is everything that is actually "yours".
+/VCPToolBox/
+/VCPChat/
+/ShorekeeperApp/
+/DSH/
+/ops/
+
+# --- secrets that must NEVER be committed, regardless of location -----------
+# (defense in depth: these also appear in sub-folder ignore rules)
+config.env
+config.env.local
+config(*).env
+.env
+.env.*
+!.env.example
+!config.env.example
+**/config.env
+!**/config.env.example
+.credentials.yaml
+code.bin
+*.pem
+*.key
+*.pfx
+token.txt
+glm_usage/
+sslkey.log
+
+# --- generic junk ------------------------------------------------------------
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.log
+*.log.*
+*.tmp
+*.bak
+*.bak-*
+*.bak_*
+*.orig
+*.rej
+*.swp
+*~
+node_modules/
+__pycache__/
+*.pyc
+
+# --- runtime / cache / personal data ---------------------------------------
+sessions/
+storages/
+logs/
+.history/
+.cache/
+.file_cache/
+dream_logs/
+VCPAsyncResults/
+Output/
+AppData/
+boss5/
+bili_lottery/
+.corepack-home/
+.acl-recovery/
+acl-diag/
+.pnpm-bin/
+syc/
+selftest/
+archive/
+patch/
+DSH_backup_*/
+evidence_*/
+reconcile/
+sandbox/
+VectorStore/
+dailynote/*
+!dailynote/DailyNoteCreateHere.txt
+!dailynote/ExampleMaid/
+!dailynote/VCP*/
+!dailynote/前思维簇/
+!dailynote/反思簇/
+!dailynote/可可的知识/
+!dailynote/已整理/
+!dailynote/测试思维簇/
+!dailynote/结果辩证簇/
+!dailynote/逻辑推理簇/
+!dailynote/陈词总结梳理簇/
+
+# --- files whose names are obviously operational debris ----------------------
+t __VCP_COMMAND_*
+dsh_watchdog.beacon
+dsh_watchdog.heartbeat
+dsh_watchdog.lock
+dsh_watchdog.log*
+dsh_watchdog_pending.json
+watchdog_lost.log
+dsh_web*_*.txt
+web*_out.txt
+web*_err.txt
+web_pm2_*
+diag*_*.txt
+gdb_*.gdb
+*.hevc
+sk_shot_*.png
+handover_result.txt
+ledger_tail.bak
+ledger.jsonl
+skweb.state.json
+loudness_cache.db
+restart_report*.txt
+streamtest*.js
+r71_*
+kali_ip_*
+修改记录册*.txt
+toolbell_zh.txt
+answer_*.txt
+
+# --- reports that matched debris patterns above; explicitly re-included ---
+!/docs/reports/r71_*
+!/docs/toolbell_zh.txt
+

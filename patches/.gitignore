@@ -1,0 +1,6 @@
+# Defense in depth: never let a live credential file slip into a patch tree
+config.env
+.env
+*.bak*
+cache.json
+token.txt

@@ -1,0 +1,38 @@
+lockfileVersion: '9.0'
+
+settings:
+  autoInstallPeers: false
+  excludeLinksFromLockfile: false
+
+importers:
+
+  .:
+    dependencies:
+      mira_account:
+        specifier: file:D:/VCP/DSH/mira_plugins/mira_account
+        version: file:../../../mira_plugins/mira_account
+      mira_bilibili:
+        specifier: file:D:/VCP/DSH/mira_plugins/mira_bilibili
+        version: file:../../../mira_plugins/mira_bilibili
+      mira_zhipu_mcp:
+        specifier: file:D:/VCP/DSH/mira_plugins/mira_zhipu_mcp
+        version: file:../../../mira_plugins/mira_zhipu_mcp
+
+packages:
+
+  mira_account@file:../../../mira_plugins/mira_account:
+    resolution: {directory: ../../../mira_plugins/mira_account, type: directory}
+
+  mira_bilibili@file:../../../mira_plugins/mira_bilibili:
+    resolution: {directory: ../../../mira_plugins/mira_bilibili, type: directory}
+
+  mira_zhipu_mcp@file:../../../mira_plugins/mira_zhipu_mcp:
+    resolution: {directory: ../../../mira_plugins/mira_zhipu_mcp, type: directory}
+
+snapshots:
+
+  mira_account@file:../../../mira_plugins/mira_account: {}
+
+  mira_bilibili@file:../../../mira_plugins/mira_bilibili: {}
+
+  mira_zhipu_mcp@file:../../../mira_plugins/mira_zhipu_mcp: {}

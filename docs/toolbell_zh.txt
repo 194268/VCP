@@ -1,0 +1,1 @@
+守岸人: 会话工具调用卡死30分钟(approval=never,非审批门,answer武器无用)。请读该会话projcache审计pendingCalls(值=纯ms数字=在途调用);确认卡死则提醒漂泊者在WebUI手动打断,勿自行开门。

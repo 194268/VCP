@@ -1,0 +1,12 @@
+{
+  "schemaVersion": 1,
+  "servers": {
+    "zhipu_search": { "url": "https://open.bigmodel.cn/api/mcp/web_search_prime/mcp", "kind": "remote", "timeoutMs": 60000 },
+    "zhipu_reader": { "url": "https://open.bigmodel.cn/api/mcp/web_reader/mcp", "kind": "remote", "timeoutMs": 90000 },
+    "zhipu_zread":  { "url": "https://open.bigmodel.cn/api/mcp/zread/mcp", "kind": "remote", "timeoutMs": 60000 },
+    "zhipu_vision": { "kind": "stdio", "command": "npx.cmd", "args": ["-y", "@z_ai/mcp-server@latest"], "env": { "Z_AI_MODE": "ZHIPU" } }
+  },
+  "limits": { "perTask": 20, "perHour": 30, "perDay": 80, "reserveBelow": 10 },
+  "cache": { "search": 900, "reader": 3600, "zread": 86400 },
+  "reader": { "maxChars": 8000 }
+}

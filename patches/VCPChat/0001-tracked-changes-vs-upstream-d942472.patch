@@ -1,0 +1,2759 @@
+diff --git a/.gitignore b/.gitignore
+index e00d4a5..35dbcb2 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -37,3 +37,13 @@ vendor/LibreHardwareMonitor/*
+ 
+ # 忽略 WebIndexTTS2 生成输出目录
+ /WebIndexTTS2/tmp-output/
++
++# ===== syc local additions (monorepo import 2026-12-15) =====
++Output/
++logs/
++loudness_cache.db
++*.bak-*
++*.bak_*
++*.orig
++PowerShellExecutor/tmp/
++**/tmp/
+\ No newline at end of file
+diff --git a/VCPDistributedServer/Plugin/PowerShellExecutor/PowerShellExecutor.js b/VCPDistributedServer/Plugin/PowerShellExecutor/PowerShellExecutor.js
+index 0a19d76..783a7f7 100644
+--- a/VCPDistributedServer/Plugin/PowerShellExecutor/PowerShellExecutor.js
++++ b/VCPDistributedServer/Plugin/PowerShellExecutor/PowerShellExecutor.js
+@@ -1,846 +1,437 @@
+-const pty = require('node-pty');
+-const os = require('os');
+-const { spawn } = require('child_process');
+-const path = require('path');
+-const fs = require('fs');
+-const crypto = require('crypto');
+-const { BrowserWindow, ipcMain, clipboard } = require('electron');
+-const tmp = require('tmp');
+-const chokidar = require('chokidar');
+-
+-// --- GUI Window Management ---
+-let guiWindow = null;
+-
+-function ensureGuiWindow() {
+-    if (guiWindow && !guiWindow.isDestroyed()) {
+-        guiWindow.focus();
+-        return;
+-    }
+-
+-    guiWindow = new BrowserWindow({
+-        width: 800,
+-        height: 600,
+-        title: 'VCP PowerShell Executor',
+-        frame: false, // 禁用窗口边框
+-        ...(process.platform === 'darwin' ? {} : { titleBarStyle: 'hidden' }),
+-        webPreferences: {
+-            preload: path.join(__dirname, 'gui', 'preload.js'),
+-            nodeIntegration: false, // 禁用 Node.js 集成以增强安全性
+-            contextIsolation: true, // 启用上下文隔离
+-            spellcheck: false,
+-            // 将 node_modules 的路径作为参数传递给窗口，以便在 HTML 中使用
+-            additionalArguments: [`--node-modules-path=${path.join(__dirname, '..', '..', '..', '..', 'node_modules')}`]
+-        },
+-        autoHideMenuBar: true,
+-    });
+-
+-    guiWindow.loadFile(path.join(__dirname, 'gui', 'PowerShellViewer.html'));
+-
+-    guiWindow.on('closed', () => {
+-        guiWindow = null;
+-        // 当GUI关闭时，也终止关联的 pty 进程
+-        if (ptyProcess) {
+-            try {
+-                ptyProcess.kill();
+-                console.log('[PowerShellExecutor] GUI closed, associated pty process terminated.');
+-            } catch (e) {
+-                console.error('[PowerShellExecutor] Error terminating pty process on GUI close:', e);
+-            }
+-            // ptyProcess 的 onExit 事件处理器会自动将其设置为 null 并从 childProcesses 集合中移除
+-        }
+-    });
+-}
+-
+-// --- 主题管理与文件监视 ---
+-const settingsPath = path.join(__dirname, '..', '..', '..', 'AppData', 'settings.json');
+-let settingsWatcher = null;
+-let lastSentTheme = null; // 用于存储上一次发送的主题名称
+-
+-/**
+- * 读取、比较并发送主题更新。
+- * 只有当主题名称实际发生变化时，才会向GUI发送事件。
+- * @param {Electron.WebContents} targetWebContents - 目标窗口的 webContents。
+- * @param {boolean} [forceSend=false] - 是否强制发送，即使用于初始化。
+- */
+-function sendThemeUpdate(targetWebContents, forceSend = false) {
+-    if (!targetWebContents || targetWebContents.isDestroyed()) {
+-        return;
+-    }
+-    try {
+-        let currentTheme = 'dark'; // 默认主题
+-        if (fs.existsSync(settingsPath)) {
+-            const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
+-            currentTheme = settings.currentThemeMode || 'dark';
+-        }
+-
+-        // 只有当主题变化或强制发送时，才进行通信
+-        if (currentTheme !== lastSentTheme || forceSend) {
+-            targetWebContents.send('theme-init', { themeName: currentTheme });
+-            lastSentTheme = currentTheme; // 更新已发送的主题记录
+-            console.log(`[PowerShellExecutor] Theme updated to: ${currentTheme}`);
+-        }
+-    } catch (error) {
+-        console.error('[PowerShellExecutor] Error reading or sending theme settings:', error);
+-    }
+-}
+-
+-// 初始化文件监视器
+-function setupThemeWatcher() {
+-    if (settingsWatcher) {
+-        settingsWatcher.close();
+-    }
+-    settingsWatcher = chokidar.watch(settingsPath, {
+-        persistent: true,
+-        ignoreInitial: true
+-    });
+-
+-    settingsWatcher.on('change', () => {
+-        if (guiWindow && !guiWindow.isDestroyed()) {
+-            sendThemeUpdate(guiWindow.webContents);
+-        }
+-    });
+-}
+-
+-// 在插件加载时启动监视
+-setupThemeWatcher();
+-
+-
+-// 监听来自GUI的“就绪”信号
+-ipcMain.on('powershell-gui-ready', (event) => {
+-    // 当GUI准备好时，发送初始主题
+-    // 强制发送初始主题
+-    sendThemeUpdate(event.sender, true);
+-});
+-
+-// 监听来自GUI的用户命令
+-ipcMain.on('powershell-command', (event, command) => {
+-    if (ptyProcess && command) {
+-        // 将用户输入的命令写入 pty 进程
+-        ptyProcess.write(`${command}\r`);
+-    }
+-});
+-
+-// 监听来自GUI的复制请求
+-ipcMain.on('copy-to-clipboard', (event, text) => {
+-    if (text) {
+-        clipboard.writeText(text);
+-    }
+-});
+-
+-// 监听来自GUI的尺寸调整请求
+-ipcMain.on('powershell-resize', (event, { cols, rows }) => {
+-    if (ptyProcess) {
+-        try {
+-            ptyProcess.resize(cols, rows);
+-        } catch (e) {
+-            console.error('[PowerShellExecutor] Failed to resize pty:', e);
+-        }
+-    }
+-});
+-
+-// --- 新增：窗口控制事件监听 ---
+-ipcMain.on('minimize-window', () => {
+-    if (guiWindow) guiWindow.minimize();
+-});
+-
+-ipcMain.on('maximize-window', () => {
+-    if (guiWindow) {
+-        if (guiWindow.isMaximized()) {
+-            guiWindow.unmaximize();
+-        } else {
+-            guiWindow.maximize();
+-        }
+-    }
+-});
+-
+-ipcMain.on('close-window', () => {
+-    if (guiWindow) guiWindow.close();
+-});
+-
+-// --- ANSI Escape Code Stripper ---
+-/**
+- * 从字符串中移除 ANSI 转义序列（用于控制颜色的代码）。
+- * @param {string} str - 可能包含 ANSI 代码的输入字符串。
+- * @returns {string} - 清理后的纯文本字符串。
+- */
+-function stripAnsi(str) {
+-    // 正则表达式用于匹配并移除 ANSI 转义码
+-    return str.replace(
+-        /[\u001b\u009b][[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><]/g,
+-        ''
+-    );
+-}
+-
+-/**
+- * 清理终端控制字符，避免退格、响铃等字符污染返回结果。
+- * @param {string} str - 原始终端输出。
+- * @returns {string} - 清理后的文本。
+- */
+-function sanitizeTerminalOutput(str) {
+-    if (!str) {
+-        return '';
+-    }
+-
+-    const withoutAnsi = stripAnsi(str);
+-
+-    // 处理退格：按终端语义移除“前一个字符 + \b”
+-    let cleaned = withoutAnsi;
+-    while (/[^\n]\x08/.test(cleaned)) {
+-        cleaned = cleaned.replace(/[^\n]\x08/g, '');
+-    }
+-
+-    return cleaned
+-        .replace(/\x08/g, '')                 // 孤立 backspace
+-        .replace(/\x07/g, '')                 // bell
+-        .replace(/\x00/g, '')                 // null
+-        .replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/g, '') // OSC 序列
+-        .replace(/\r(?!\n)/g, '');            // 裸 \r
+-}
+-
+-
+-// --- 模块级状态 ---
+-// 用于保存持久化的伪终端（PowerShell）进程
+-let ptyProcess = null;
+-// 移除 fullTerminalHistory，后端不再维护终端内容的完整状态
+-// 新增：用于跟踪所有子进程，确保它们在插件卸载或程序退出时被正确清理
+-const childProcesses = new Set();
+-let guiDataListener = null; // 新增：保存GUI监听器的引用
+-let isExecutingCommand = false; // 新增：执行命令状态标志
+-
+-// --- 配置加载 ---
+-const defaultConfig = {
+-    returnMode: 'delta', // 默认为增量模式
+-    forbiddenCommands: [],
+-    authRequiredCommands: []
+-};
+-
+-try {
+-    const configPath = path.join(__dirname, 'config.env');
+-    if (fs.existsSync(configPath)) {
+-        const configContent = fs.readFileSync(configPath, 'utf-8');
+-
+-        const returnModeMatch = configContent.match(/^POWERSHELL_RETURN_MODE\s*=\s*(delta|full)/m);
+-        if (returnModeMatch) {
+-            defaultConfig.returnMode = returnModeMatch[1];
+-        }
+-
+-        const forbiddenMatch = configContent.match(/^FORBIDDEN_COMMANDS\s*=\s*(.*)/m);
+-        if (forbiddenMatch && forbiddenMatch[1]) {
+-            defaultConfig.forbiddenCommands = forbiddenMatch[1].split(',').map(c => c.trim().toLowerCase()).filter(c => c);
+-        }
+-
+-        const authRequiredMatch = configContent.match(/^AUTH_REQUIRED_COMMANDS\s*=\s*(.*)/m);
+-        if (authRequiredMatch && authRequiredMatch[1]) {
+-            defaultConfig.authRequiredCommands = authRequiredMatch[1].split(',').map(c => c.trim().toLowerCase()).filter(c => c);
+-        }
+-    }
+-} catch (error) {
+-    console.error('[PowerShellExecutor] Error reading config.env:', error);
+-}
+-
+-
+-/**
+- * 智能安全检查函数 - 区分命令关键字和路径内容
+- * @param {string} command - 要检查的命令字符串
+- * @param {string[]} forbiddenKeywords - 禁止的关键字列表
+- * @param {string[]} authRequiredKeywords - 需要授权的关键字列表
+- * @returns {object} - 检查结果 {isForbidden: boolean, needsAuth: boolean, matchedKeyword: string}
+- */
+-function intelligentSecurityCheck(command, forbiddenKeywords, authRequiredKeywords) {
+-    const result = {
+-        isForbidden: false,
+-        needsAuth: false,
+-        matchedKeyword: null,
+-        reason: null
+-    };
+-
+-    // 预处理命令：移除多余空格，转换为小写
+-    const normalizedCommand = command.trim().toLowerCase();
+-
+-    // 如果命令为空，直接返回
+-    if (!normalizedCommand) {
+-        return result;
+-    }
+-
+-    // 定义路径模式 - 常见的Windows和Unix路径格式
+-    const pathPatterns = [
+-        /[a-z]:\\[^\\/:*?"<>|]*(?:\\[^\\/:*?"<>|]*)*\\?/gi,  // Windows路径 C:\path\to\file
+-        /\/[^\/\s]*(?:\/[^\/\s]*)*\/?/g,                      // Unix路径 /path/to/file
+-        /\$env:[a-z_]+[^\\/:*?"<>|\s]*/gi,                   // PowerShell环境变量路径
+-        /\${[^}]+}[^\\/:*?"<>|\s]*/gi,                       // 变量路径 ${VAR}/path
+-        /~\/[^\/\s]*(?:\/[^\/\s]*)*\/?/g                     // 用户目录路径 ~/path
+-    ];
+-
+-    // 提取所有可能的路径
+-    const detectedPaths = [];
+-    pathPatterns.forEach(pattern => {
+-        const matches = normalizedCommand.match(pattern);
+-        if (matches) {
+-            detectedPaths.push(...matches);
+-        }
+-    });
+-
+-    // 创建不包含路径的命令版本用于安全检查
+-    let commandWithoutPaths = normalizedCommand;
+-    detectedPaths.forEach(path => {
+-        // 将路径替换为占位符，避免路径中的关键字被误判
+-        commandWithoutPaths = commandWithoutPaths.replace(path.toLowerCase(), ' __PATH_PLACEHOLDER__ ');
+-    });
+-
+-    // 清理命令：移除多余空格
+-    commandWithoutPaths = commandWithoutPaths.replace(/\s+/g, ' ').trim();
+-
+-    // 定义PowerShell命令结构模式
+-    const commandStructurePatterns = [
+-        // PowerShell cmdlet模式: Verb-Noun
+-        /\b[a-z]+-[a-z]+\b/g,
+-        // 常见命令
+-        /\b(?:get|set|new|remove|copy|move|invoke|start|stop|restart|test|clear|add|export|import|select|where|foreach|sort|group|measure|compare|out|write|read)\b/g,
+-        // 参数模式
+-        /\s-[a-z]+\b/g
+-    ];
+-
+-    // 检查禁止的关键字
+-    for (const keyword of forbiddenKeywords) {
+-        if (!keyword) continue;
+-
+-        const keywordLower = keyword.toLowerCase();
+-
+-        // 1. 首先检查是否在路径中
+-        const isInPath = detectedPaths.some(path =>
+-            path.toLowerCase().includes(keywordLower)
+-        );
+-
+-        if (isInPath) {
+-            // 如果关键字只在路径中出现，检查是否也在命令部分出现
+-            if (!commandWithoutPaths.includes(keywordLower)) {
+-                console.log(`[PowerShellExecutor] 安全检查：关键字 "${keyword}" 仅在路径中发现，允许执行`);
+-                continue; // 跳过这个关键字，不视为违规
+-            }
+-        }
+-
+-        // 2. 检查命令部分是否包含关键字
+-        if (commandWithoutPaths.includes(keywordLower)) {
+-            // 3. 进一步验证：检查关键字是否作为独立的命令或参数出现
+-            const wordBoundaryPattern = new RegExp(`\\b${keywordLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+-
+-            if (wordBoundaryPattern.test(commandWithoutPaths)) {
+-                result.isForbidden = true;
+-                result.matchedKeyword = keyword;
+-                result.reason = `命令包含被禁止的关键字: ${keyword}`;
+-                console.log(`[PowerShellExecutor] 安全检查：发现禁止的命令关键字 "${keyword}"`);
+-                return result;
+-            }
+-        }
+-    }
+-
+-    // 检查需要授权的关键字（使用相同的逻辑）
+-    for (const keyword of authRequiredKeywords) {
+-        if (!keyword) continue;
+-
+-        const keywordLower = keyword.toLowerCase();
+-
+-        // 1. 首先检查是否在路径中
+-        const isInPath = detectedPaths.some(path =>
+-            path.toLowerCase().includes(keywordLower)
+-        );
+-
+-        if (isInPath) {
+-            // 如果关键字只在路径中出现，检查是否也在命令部分出现
+-            if (!commandWithoutPaths.includes(keywordLower)) {
+-                console.log(`[PowerShellExecutor] 安全检查：授权关键字 "${keyword}" 仅在路径中发现，不需要授权`);
+-                continue; // 跳过这个关键字，不需要授权
+-            }
+-        }
+-
+-        // 2. 检查命令部分是否包含关键字
+-        if (commandWithoutPaths.includes(keywordLower)) {
+-            // 3. 进一步验证：检查关键字是否作为独立的命令或参数出现
+-            const wordBoundaryPattern = new RegExp(`\\b${keywordLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`);
+-
+-            if (wordBoundaryPattern.test(commandWithoutPaths)) {
+-                result.needsAuth = true;
+-                result.matchedKeyword = keyword;
+-                result.reason = `命令包含需要授权的关键字: ${keyword}`;
+-                console.log(`[PowerShellExecutor] 安全检查：发现需要授权的命令关键字 "${keyword}"`);
+-                // 注意：不要return，继续检查其他关键字
+-            }
+-        }
+-    }
+-
+-    return result;
+-}
+-
+-/**
+- * 启动一个独立的 Python GUI 脚本来请求管理员权限并执行命令。
+- * 这是一个"即发即忘"的操作，它会打开一个全新的、独立的管理员终端窗口。
+- * @param {string} command - 需要以管理员权限执行的命令。
+- * @returns {Promise<string>} - 一个解析为提示信息的消息。
+- */
+-function executeAdminCommand(command) {
+-    return new Promise((resolve, reject) => {
+-        // 1. 创建一个临时的输出文件
+-        tmp.file({ postfix: '.txt' }, (err, tmpFilePath, fd, cleanupCallback) => {
+-            if (err) {
+-                return reject(new Error(`无法创建临时文件: ${err.message}`));
+-            }
+-
+-            const pythonConfirmScript = path.join(__dirname, 'AdminConfirm.py');
+-            const commandAsBase64 = Buffer.from(command).toString('base64');
+-
+-            // 2. 准备传递给Python脚本的参数
+-            const scriptPathForPS = pythonConfirmScript.replace(/'/g, "''");
+-            const commandForPS = commandAsBase64.replace(/'/g, "''");
+-            const tmpPathForPS = tmpFilePath.replace(/'/g, "''");
+-            const argumentList = `"${scriptPathForPS}", "${commandForPS}", "${tmpPathForPS}"`;
+-
+-            // 3. 构造PowerShell命令以管理员权限运行Python脚本
+-            const psCommand = `Start-Process -FilePath "pythonw.exe" -ArgumentList ${argumentList} -Verb RunAs -Wait`;
+-
+-            const child = spawn('powershell.exe', [
+-                '-NoProfile',
+-                '-ExecutionPolicy', 'Bypass',
+-                '-Command', psCommand
+-            ], {
+-                windowsHide: true
+-            });
+-            childProcesses.add(child); // 跟踪进程
+-
+-            let stderrOutput = '';
+-            child.stderr.on('data', (data) => {
+-                stderrOutput += data.toString('utf-8');
+-            });
+-
+-            child.on('error', (err) => {
+-                childProcesses.delete(child); // 停止跟踪
+-                cleanupCallback(); // 清理临时文件
+-                reject(new Error(`无法启动PowerShell包装脚本: ${err.message}`));
+-            });
+-
+-            child.on('close', (code) => {
+-                childProcesses.delete(child); // 停止跟踪
+-                // PowerShell脚本执行完毕，现在我们可以安全地读取临时文件的内容了。
+-                fs.readFile(tmpFilePath, 'utf-8', (readErr, data) => {
+-                    cleanupCallback(); // 确保无论如何都清理临时文件
+-
+-                    if (readErr) {
+-                        // 如果读取文件失败，但我们从stderr得到了信息，就用它。
+-                        if (stderrOutput.trim()) {
+-                            return reject(new Error(`管理员脚本执行失败: ${stderrOutput.trim()}`));
+-                        }
+-                        return reject(new Error(`无法读取管理员任务的输出文件: ${readErr.message}`));
+-                    }
+-
+-                    const result = data.trim();
+-                    if (result === "USER_CANCELLED") {
+-                        resolve("用户取消了管理员权限请求。");
+-                    } else if (result.startsWith("ERROR:")) {
+-                        reject(new Error(result.substring(6).trim()));
+-                    } else {
+-                        resolve(result);
+-                    }
+-                });
+-            });
+-        });
+-    });
+-}
+-
+-/**
+- * 在交互模式下请求用户确认并执行命令。
+- * 这会打开一个非管理员权限的确认窗口。
+- * @param {string} command - 需要确认和执行的命令。
+- * @returns {Promise<string>} - 命令执行的结果或确认消息。
+- */
+-function executeInteractiveCommand(command) {
+-    return new Promise((resolve, reject) => {
+-        tmp.file({ postfix: '.txt' }, (err, tmpFilePath, fd, cleanupCallback) => {
+-            if (err) {
+-                return reject(new Error(`无法创建临时文件: ${err.message}`));
+-            }
+-
+-            const pythonConfirmScript = path.join(__dirname, 'AdminConfirm.py');
+-            const commandAsBase64 = Buffer.from(command).toString('base64');
+-
+-            // 注意：这里我们直接调用 pythonw.exe，而不是通过 Start-Process -Verb RunAs
+-            // 这将以当前用户权限运行脚本，弹出一个确认框而不是UAC提权框。
+-            const child = spawn('pythonw.exe', [
+-                pythonConfirmScript,
+-                commandAsBase64,
+-                tmpFilePath,
+-                '--interactive-auth' // 传递一个额外参数，让Python脚本知道这是交互式认证
+-            ], {
+-                windowsHide: true
+-            });
+-            childProcesses.add(child);
+-
+-            let stderrOutput = '';
+-            child.stderr.on('data', (data) => {
+-                stderrOutput += data.toString('utf-8');
+-            });
+-
+-            child.on('error', (err) => {
+-                childProcesses.delete(child);
+-                cleanupCallback();
+-                reject(new Error(`无法启动交互式确认脚本: ${err.message}`));
+-            });
+-
+-            child.on('close', (code) => {
+-                childProcesses.delete(child);
+-                fs.readFile(tmpFilePath, 'utf-8', (readErr, data) => {
+-                    cleanupCallback();
+-
+-                    if (readErr) {
+-                        if (stderrOutput.trim()) {
+-                            return reject(new Error(`交互式脚本执行失败: ${stderrOutput.trim()}`));
+-                        }
+-                        return reject(new Error(`无法读取交互式任务的输出文件: ${readErr.message}`));
+-                    }
+-
+-                    const result = data.trim();
+-                    if (result === "USER_CANCELLED") {
+-                        resolve("用户取消了操作。");
+-                    } else if (result.startsWith("ERROR:")) {
+-                        reject(new Error(result.substring(6).trim()));
+-                    } else {
+-                        resolve(result);
+-                    }
+-                });
+-            });
+-        });
+-    });
+-}
+-
+-/**
+- * 创建一个新的伪终端 (pty) 进程。
+- */
+-function createNewPtySession() {
+-    // 如果已存在旧进程，先销毁它
+-    if (ptyProcess) {
+-        childProcesses.delete(ptyProcess);
+-        ptyProcess.kill();
+-        // 当重置会话时，通知前端清屏
+-        if (guiWindow && !guiWindow.isDestroyed()) {
+-            guiWindow.webContents.send('powershell-clear');
+-        }
+-    }
+-
+-    let shell = 'bash';
+-    let args = [];
+-
+-    if (os.platform() === 'win32') {
+-        // 优先使用 PowerShell Core (pwsh.exe)，如果不存在则回退到 Windows PowerShell (powershell.exe)
+-        const pwshPath = path.join(process.env.PROGRAMFILES, 'PowerShell', '7', 'pwsh.exe');
+-        if (fs.existsSync(pwshPath)) {
+-            shell = pwshPath;
+-        } else {
+-            shell = 'powershell.exe';
+-        }
+-        args = ['-NoLogo'];
+-    }
+-
+-    ptyProcess = pty.spawn(shell, args, {
+-        name: 'xterm-color',
+-        cwd: process.env.USERPROFILE || process.env.HOME,
+-        env: process.env
+-    });
+-    childProcesses.add(ptyProcess);
+-
+-    // 设置 PowerShell 输出为 UTF-8 编码
+-    ptyProcess.write('[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\r');
+-
+-    // 创建GUI数据监听器（带执行状态检查）
+-    guiDataListener = (data) => {
+-        // 关键修复：执行命令期间不向GUI发送数据
+-        if (isExecutingCommand) {
+-            return;
+-        }
+-
+-        if (guiWindow && !guiWindow.isDestroyed()) {
+-            const dataStr = data.toString('utf-8');
+-            if (dataStr) {
+-                guiWindow.webContents.send('powershell-data', dataStr);
+-            }
+-        }
+-    };
+-
+-    // 设置数据监听器，将所有 pty 输出直接代理到 GUI
+-    ptyProcess.onData(guiDataListener);
+-
+-    // 当 pty 进程意外退出时，清理资源
+-    ptyProcess.onExit(() => {
+-        childProcesses.delete(ptyProcess);
+-        ptyProcess = null;
+-        guiDataListener = null;
+-        isExecutingCommand = false;
+-    });
+-}
+-
+-/**
+- * 插件的主入口点，由 PluginManager 直接调用。
+- * @param {object} args - 从 AI 工具调用中解析出的参数。
+- * @returns {Promise<string>} - 命令执行的结果。
+- */
+-/**
+- * 在给定的 pty 会话中执行单条命令并返回其增量输出。
+- * @param {object} ptyProcess - node-pty 实例。
+- * @param {string} singleCommand - 要执行的单条命令。
+- * @returns {Promise<string>} - 该命令的增量输出。
+- */
+-function executeSingleCommandInPty(ptyProcess, singleCommand) {
+-    return new Promise((resolve, reject) => {
+-        if (!ptyProcess) {
+-            return reject(new Error("PTY process is not available."));
+-        }
+-
+-        let rawOutput = '';
+-        let hasSeenStartBoundary = false;
+-        let settled = false;
+-
+-        const startBoundary = `__VCP_COMMAND_START_${crypto.randomUUID()}__`;
+-        const endBoundary = `__VCP_COMMAND_END_${crypto.randomUUID()}__`;
+-
+-        const cleanupListener = (listenerDisposable, timeoutId) => {
+-            if (timeoutId) {
+-                clearTimeout(timeoutId);
+-            }
+-            if (listenerDisposable && typeof listenerDisposable.dispose === 'function') {
+-                listenerDisposable.dispose();
+-            }
+-        };
+-
+-        const flushToGui = (text) => {
+-            if (guiWindow && !guiWindow.isDestroyed() && text) {
+-                guiWindow.webContents.send('powershell-data', text);
+-            }
+-        };
+-
+-        const listenerDisposable = ptyProcess.onData((data) => {
+-            if (settled) {
+-                return;
+-            }
+-
+-            let chunk = data.toString('utf-8');
+-
+-            // 丢弃开始边界之前的所有迟到输出，避免上一条命令残留串入本次结果
+-            if (!hasSeenStartBoundary) {
+-                const startIndex = chunk.indexOf(startBoundary);
+-                if (startIndex === -1) {
+-                    return;
+-                }
+-
+-                hasSeenStartBoundary = true;
+-                chunk = chunk.substring(startIndex + startBoundary.length);
+-            }
+-
+-            const endIndex = chunk.indexOf(endBoundary);
+-            if (endIndex !== -1) {
+-                const finalChunk = chunk.substring(0, endIndex);
+-                rawOutput += finalChunk;
+-                flushToGui(finalChunk);
+-
+-                settled = true;
+-                cleanupListener(listenerDisposable, timeoutId);
+-                resolve(sanitizeTerminalOutput(rawOutput).trim());
+-                return;
+-            }
+-
+-            rawOutput += chunk;
+-            flushToGui(chunk);
+-        });
+-
+-        const timeoutId = setTimeout(() => {
+-            if (settled) {
+-                return;
+-            }
+-            settled = true;
+-            cleanupListener(listenerDisposable, timeoutId);
+-            reject(new Error(`Command "${singleCommand}" timed out after 60 seconds.`));
+-        }, 60000);
+-
+-        const escapedCommand = singleCommand.replace(/`/g, '``');
+-        const wrappedCommand = [
+-            `Write-Host "${startBoundary}"`,
+-            `& {`,
+-            escapedCommand,
+-            `}`,
+-            `Write-Host "${endBoundary}"`
+-        ].join('\r\n');
+-
+-        ptyProcess.write(`${wrappedCommand}\r\n`);
+-    });
+-}
+-
+-
+-async function processToolCall(args) {
+-    // --- 1. 解析和排序命令 ---
+-    const commandEntries = Object.entries(args)
+-        .filter(([key]) => key.startsWith('command'))
+-        .map(([key, value]) => {
+-            const match = key.match(/^command(\d*)$/);
+-            const index = match ? (match[1] === '' ? 0 : parseInt(match[1], 10)) : -1;
+-            return { key, value, index };
+-        })
+-        .filter(item => item.index !== -1)
+-        .sort((a, b) => a.index - b.index);
+-
+-    if (commandEntries.length === 0) {
+-        throw new Error('未提供任何有效的 command 参数 (例如 command, command1, command2)。');
+-    }
+-
+-    // --- 2. 智能安全预检查 ---
+-    let needsInteractiveAuth = false;
+-    for (const entry of commandEntries) {
+-        const securityResult = intelligentSecurityCheck(
+-            entry.value,
+-            defaultConfig.forbiddenCommands,
+-            defaultConfig.authRequiredCommands
+-        );
+-
+-        if (securityResult.isForbidden) {
+-            throw new Error(`执行被阻止：${securityResult.reason}`);
+-        }
+-
+-        if (securityResult.needsAuth) {
+-            needsInteractiveAuth = true;
+-            console.log(`[PowerShellExecutor] 命令 "${entry.value}" 需要交互式授权：${securityResult.reason}`);
+-        }
+-    }
+-
+-    // --- 3. 初始化会话和参数 ---
+-    const lastCommandIndex = commandEntries[commandEntries.length - 1].index;
+-    const getArg = (key, defaultVal) => {
+-        const indexedKey = `${key}${lastCommandIndex || ''}`;
+-        return args[indexedKey] !== undefined ? args[indexedKey] : (args[key] !== undefined ? args[key] : defaultVal);
+-    };
+-
+-    const requireAdmin = getArg('requireAdmin', false);
+-    const newSession = getArg('newSession', false);
+-    const finalReturnMode = getArg('returnMode', defaultConfig.returnMode);
+-
+-    // --- 4. 根据模式选择执行路径 ---
+-
+-    // 路径 A: 管理员模式 (最高优先级)
+-    if (requireAdmin) {
+-        if (commandEntries.length > 1) {
+-            throw new Error("管理员模式 (requireAdmin: true) 不支持执行多个命令链。");
+-        }
+-        if (ptyProcess) {
+-            ptyProcess.kill();
+-            ptyProcess = null;
+-        }
+-        const command = commandEntries[0].value;
+-        const fullCommand = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ${command}`;
+-        const output = await executeAdminCommand(fullCommand);
+-        const cleanOutput = output.replace(/\r\n/g, '\n').replace(/\r/g, '');
+-        return { content: [{ type: 'text', text: `\`\`\`powershell\n${cleanOutput}\n\`\`\`` }] };
+-    }
+-
+-    // 路径 B: 交互式授权模式
+-    if (needsInteractiveAuth) {
+-        const combinedCommand = commandEntries.map(e => e.value).join('; ');
+-        const fullCommand = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ${combinedCommand}`;
+-        // 注意：此模式下，命令将在新的、非持久化的进程中执行，而不是在PTY会话中。
+-        const output = await executeInteractiveCommand(fullCommand);
+-        const cleanOutput = output.replace(/\r\n/g, '\n').replace(/\r/g, '');
+-        return { content: [{ type: 'text', text: `\`\`\`powershell\n${cleanOutput}\n\`\`\`` }] };
+-    }
+-
+-    // 路径 C: 标准非管理员会话执行
+-    ensureGuiWindow();
+-
+-    if (newSession || !ptyProcess) {
+-        createNewPtySession();
+-        await new Promise(resolve => setTimeout(resolve, 500)); // 等待PTY初始化
+-    }
+-
+-    const deltaOutputs = [];
+-    isExecutingCommand = true;
+-    try {
+-        for (const entry of commandEntries) {
+-            const command = entry.value;
+-            const currentReturnModeKey = `returnMode${entry.index || ''}`;
+-            const currentReturnMode = args[currentReturnModeKey] || finalReturnMode;
+-
+-            try {
+-                const output = await executeSingleCommandInPty(ptyProcess, command);
+-                deltaOutputs.push({ command, output, returnMode: currentReturnMode });
+-            } catch (error) {
+-                throw new Error(`在执行命令 "${command}" 时出错: ${error.message}`);
+-            }
+-        }
+-    } finally {
+-        isExecutingCommand = false;
+-    }
+-
+-    // --- 5. 格式化并返回结果 ---
+-    let finalOutput = '';
+-    if (finalReturnMode === 'full') {
+-        finalOutput = deltaOutputs.length > 0 ? deltaOutputs[deltaOutputs.length - 1].output : '';
+-    } else { // delta 模式
+-        if (deltaOutputs.length === 1) {
+-            finalOutput = deltaOutputs[0].output;
+-        } else {
+-            finalOutput = deltaOutputs.map(res =>
+-                `---[Output for: ${res.command}]---\n${res.output}`
+-            ).join('\n\n');
+-        }
+-    }
+-
+-    const cleanOutput = finalOutput.replace(/\r\n/g, '\n').replace(/\r/g, '');
+-    return { content: [{ type: 'text', text: `\`\`\`powershell\n${cleanOutput}\n\`\`\`` }] };
+-}
+-
+-/**
+- * 清理插件资源，在主程序退出或插件重载时调用。
+- */
+-function cleanup() {
+-    console.log('[PowerShellExecutor] 正在清理资源...');
+-
+-    // 1. 关闭并销毁 GUI 窗口
+-    if (guiWindow && !guiWindow.isDestroyed()) {
+-        try {
+-            // 移除 'closed' 监听器，以避免在程序化关闭时触发额外的 ptyProcess.kill()
+-            guiWindow.removeAllListeners('closed');
+-            guiWindow.close();
+-            console.log('[PowerShellExecutor] GUI 窗口已关闭。');
+-        } catch (e) {
+-            console.error('[PowerShellExecutor] 关闭 GUI 窗口时出错:', e);
+-        }
+-        guiWindow = null;
+-    }
+-
+-    // 2. 终止所有跟踪的子进程
+-    if (childProcesses.size > 0) {
+-        console.log(`[PowerShellExecutor] 正在终止 ${childProcesses.size} 个子进程...`);
+-        for (const processToKill of childProcesses) {
+-            try {
+-                // ptyProcess 和 child_process 对象都有一个 .kill() 方法
+-                processToKill.kill();
+-                console.log(`[PowerShellExecutor] 进程 (PID: ${processToKill.pid}) 已终止。`);
+-            } catch (e) {
+-                console.error(`[PowerShellExecutor] 终止进程 (PID: ${processToKill.pid}) 时出错:`, e);
+-            }
+-        }
+-        childProcesses.clear();
+-    }
+-
+-    // 3. 停止文件监视器
+-    if (settingsWatcher) {
+-        try {
+-            settingsWatcher.close();
+-            settingsWatcher = null;
+-            console.log('[PowerShellExecutor] Settings file watcher stopped.');
+-        } catch (e) {
+-            console.error('[PowerShellExecutor] Error stopping settings watcher:', e);
+-        }
+-    }
+-
+-    // 4. 确保 ptyProcess 状态被重置
+-    ptyProcess = null;
+-}
+-
+-// 导出 processToolCall 函数和 cleanup 函数
+-module.exports = {
+-    processToolCall,
+-    cleanup
+-};
+\ No newline at end of file
++#!/usr/bin/env node
++'use strict';
++
++/**
++ * PowerShellExecutor.js — v3.0.0 · stateless hybrid-service plugin (VCPDistributedServer) on the shared oneshot core
++ *
++ * EN
++ *   v3.0.0: the persistent PTY session is gone. Every tool call is a stateless oneshot run delegated to
++ *   psExecutorCore.js (fresh `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File <tmp\script\<uuid>.ps1>` per request,
++ *   UTF-8 byte-identical transport, AST syntax/security pre-check BEFORE anything executes, timeout with
++ *   process-tree kill, output spill + head/tail retention, detached background tasks). Both the VCPToolBox
++ *   stdio plugin and this distributed plugin share the exact same core file (SHA256-identical copy).
++ *   Kept for compatibility: processToolCall(args) → { content:[{type:'text',text}] }, cleanup(),
++ *   requireAdmin (single command → AdminConfirm.py UAC path), interactive human confirmation
++ *   (AdminConfirm.py --interactive-auth confirms AND executes; the core only decides *that* authorization
++ *   is needed, without executing anything), the Electron viewer window with the same IPC channels
++ *   (powershell-gui-ready / powershell-data(string) / powershell-clear / theme-init / copy-to-clipboard /
++ *   powershell-resize(no-op without PTY) / window controls). returnMode / newSession are accepted no-ops.
++ *   Electron is required lazily: under plain node (tests, no server) the module loads and runs headless;
++ *   the GUI / confirm / admin bridges are injectable via _setBridge() for tests.
++ *   All command-level outcomes (success / error / timeout / syntax / rejected / background) are returned
++ *   as data (status=… exit=… time=…ms in the text); only programmer-level failures throw.
++ *
++ * CN
++ *   v3.0.0：无状态。不再维护持久 PTY 会话；每次工具调用都是一次性的，交给与 VCPToolBox 版完全相同
++ *   （SHA256 一致）的共享内核 psExecutorCore.js：每次请求新起 powershell.exe，UTF-8 字节级一致传输，
++ *   执行前先做 AST 语法/安全检查，超时整树击杀，输出溢写盘保留首尾，后台任务 detached。
++ *   保留的兼容面：processToolCall(args) → { content:[{type:'text',text}] }、cleanup()、
++ *   requireAdmin（单命令 → AdminConfirm.py UAC 提权路径）、人类交互确认（AdminConfirm.py --interactive-auth
++ *   由 Python 弹窗确认并执行；内核只负责判定「需要授权」，不会执行任何内容）、Electron 查看窗口及其全部 IPC
++ *   通道（powershell-gui-ready / powershell-data(字符串) / powershell-clear / theme-init / copy-to-clipboard /
++ *   powershell-resize(无 PTY，空操作) / 窗口控制）。returnMode、newSession 仍被接受但不再有意义。
++ *   Electron 按需加载：在纯 node（测试、无服务器）下模块可加载并以无头方式运行；GUI / 确认 / 提权桥接
++ *   可通过 _setBridge() 注入。所有命令级结果都作为数据返回，只有程序级故障才抛错。
++ */
++
++const path = require('path');
++const fs = require('fs');
++const crypto = require('crypto');
++const { spawn } = require('child_process');
++const core = require('./psExecutorCore');
++
++const PLUGIN_VERSION = '3.0.0';
++const PLUGIN_DIR = __dirname;
++
++// ---------------------------------------------------------------------------
++// 外部桥接（Electron GUI / 人类确认 / 提权执行）—— 测试可通过 _setBridge() 替换
++// ---------------------------------------------------------------------------
++
++const bridge = {
++  send: null,    // (channel, payload) => void           向 GUI 推送（powershell-data 的 payload 必须是字符串）
++  open: null,    // () => boolean                        打开/聚焦 GUI 窗口
++  confirm: null, // async (commandText) => { cancelled, output }   非管理员：人类确认并由 AdminConfirm.py 执行
++  adminRun: null // async (commandText) => { cancelled, output }   管理员：UAC 确认并由 AdminConfirm.py 执行
++};
++
++function _setBridge(partial) {
++  const prev = { ...bridge };
++  Object.assign(bridge, partial || {});
++  return () => Object.assign(bridge, prev);
++}
++
++// ---------------------------------------------------------------------------
++// Electron GUI（按需）
++// ---------------------------------------------------------------------------
++
++let electron = null;       // { app, BrowserWindow, ipcMain, clipboard }
++let guiWindow = null;
++let settingsWatcher = null;
++let lastSentTheme = null;
++let wired = false;
++const ipcHandlers = [];    // [channel, listener] —— cleanup 时逐个移除
++
++const CH = {
++  data: 'powershell-data',
++  clear: 'powershell-clear',
++  theme: 'theme-init',
++  ready: 'powershell-gui-ready',
++  command: 'powershell-command',
++  copy: 'copy-to-clipboard',
++  resize: 'powershell-resize'
++};
++const settingsPath = path.join(PLUGIN_DIR, '..', '..', '..', 'AppData', 'settings.json');
++
++function wireElectron() {
++  if (wired) return;
++  wired = true;
++  let e = null;
++  try { e = require('electron'); } catch (_) { e = null; }
++  if (!e || typeof e.BrowserWindow !== 'function' || !e.ipcMain) return; // 纯 node / 非 Electron：无 GUI
++  electron = e;
++  bridge.open = () => { ensureGuiWindow(); return !!(guiWindow && !guiWindow.isDestroyed()); };
++  bridge.send = guiSend;
++  if (!bridge.confirm) bridge.confirm = (text) => runAdminConfirm(text, { interactive: true });
++  if (!bridge.adminRun) bridge.adminRun = (text) => runAdminConfirm(text, { interactive: false });
++  registerIpc();
++  setupThemeWatcher();
++}
++
++function ensureGuiWindow() {
++  if (!electron || !electron.app || !electron.app.isReady()) return false;
++  if (guiWindow && !guiWindow.isDestroyed()) { try { guiWindow.focus(); } catch (_) { /* ignore */ } return true; }
++  guiWindow = new electron.BrowserWindow({
++    width: 800,
++    height: 600,
++    title: 'VCP PowerShell Executor',
++    frame: false,
++    ...(process.platform === 'darwin' ? {} : { titleBarStyle: 'hidden' }),
++    webPreferences: {
++      preload: path.join(PLUGIN_DIR, 'gui', 'preload.js'),
++      nodeIntegration: false,
++      contextIsolation: true,
++      spellcheck: false,
++      additionalArguments: [`--node-modules-path=${path.join(PLUGIN_DIR, '..', '..', '..', '..', 'node_modules')}`]
++    },
++    autoHideMenuBar: true
++  });
++  guiWindow.loadFile(path.join(PLUGIN_DIR, 'gui', 'PowerShellViewer.html'));
++  guiWindow.on('closed', () => { guiWindow = null; });
++  return true;
++}
++
++function guiSend(channel, payload) {
++  if (!guiWindow || guiWindow.isDestroyed()) return false;
++  try { guiWindow.webContents.send(channel, payload); return true; } catch (_) { return false; }
++}
++
++function sendThemeUpdate(targetWebContents, forceSend = false) {
++  if (!targetWebContents || targetWebContents.isDestroyed()) return;
++  try {
++    let currentTheme = 'dark';
++    if (fs.existsSync(settingsPath)) {
++      const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf-8'));
++      currentTheme = settings.currentThemeMode || 'dark';
++    }
++    if (currentTheme !== lastSentTheme || forceSend) {
++      targetWebContents.send(CH.theme, { themeName: currentTheme });
++      lastSentTheme = currentTheme;
++    }
++  } catch (error) {
++    console.error('[PowerShellExecutor] Error reading or sending theme settings:', error);
++  }
++}
++
++function setupThemeWatcher() {
++  if (settingsWatcher) { try { settingsWatcher.close(); } catch (_) { /* ignore */ } settingsWatcher = null; }
++  const onChange = () => { if (guiWindow && !guiWindow.isDestroyed()) sendThemeUpdate(guiWindow.webContents); };
++  try {
++    const chokidar = require('chokidar'); // VCPChat 自带；缺失时退回 fs.watch
++    settingsWatcher = chokidar.watch(settingsPath, { persistent: true, ignoreInitial: true });
++    settingsWatcher.on('change', onChange);
++    return;
++  } catch (_) { /* fall back */ }
++  try { settingsWatcher = fs.watch(settingsPath, onChange); } catch (_) { settingsWatcher = null; }
++}
++
++function registerIpc() {
++  const { ipcMain, clipboard } = electron;
++  const on = (channel, fn) => { ipcMain.on(channel, fn); ipcHandlers.push([channel, fn]); };
++  on(CH.ready, (event) => sendThemeUpdate(event.sender, true));
++  on(CH.command, (event, command) => { if (command) void runUserCommand(String(command)); });
++  on(CH.copy, (event, text) => { if (text) clipboard.writeText(text); });
++  on(CH.resize, () => { /* 无 PTY：尺寸由 xterm 自行管理 */ });
++  on('minimize-window', () => { if (guiWindow && !guiWindow.isDestroyed()) guiWindow.minimize(); });
++  on('maximize-window', () => {
++    if (guiWindow && !guiWindow.isDestroyed()) { if (guiWindow.isMaximized()) guiWindow.unmaximize(); else guiWindow.maximize(); }
++  });
++  on('close-window', () => { if (guiWindow && !guiWindow.isDestroyed()) guiWindow.close(); });
++}
++
++// ---------------------------------------------------------------------------
++// AdminConfirm.py 桥接（UAC 提权 / 交互确认 + 执行）
++// ---------------------------------------------------------------------------
++
++function runAdminConfirm(command, { interactive }) {
++  return new Promise((resolve, reject) => {
++    const dir = path.join(PLUGIN_DIR, 'tmp', 'admin');
++    fs.mkdirSync(dir, { recursive: true });
++    const outFile = path.join(dir, `${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}.txt`);
++    const script = path.join(PLUGIN_DIR, 'AdminConfirm.py');
++    const b64 = Buffer.from(command, 'utf8').toString('base64');
++    const q = (s) => String(s).replace(/'/g, "''");
++    let child;
++    try {
++      if (interactive) {
++        child = spawn('pythonw.exe', [script, b64, outFile, '--interactive-auth'], { windowsHide: true });
++      } else {
++        const ps = `Start-Process -FilePath "pythonw.exe" -ArgumentList "${q(script)}", "${q(b64)}", "${q(outFile)}" -Verb RunAs -Wait`;
++        child = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], { windowsHide: true });
++      }
++    } catch (e) {
++      return reject(new Error(`${interactive ? '无法启动交互式确认脚本' : '无法启动 PowerShell 包装脚本'}: ${e.message}`));
++    }
++    let stderrOutput = '';
++    child.stderr.on('data', (d) => { stderrOutput += d.toString('utf-8'); });
++    child.on('error', (err) => reject(new Error(`${interactive ? '无法启动交互式确认脚本' : '无法启动PowerShell包装脚本'}: ${err.message}`)));
++    child.on('close', () => {
++      fs.readFile(outFile, 'utf-8', (readErr, data) => {
++        try { fs.unlinkSync(outFile); } catch (_) { /* ignore */ }
++        if (readErr) {
++          if (stderrOutput.trim()) return reject(new Error(`${interactive ? '交互式脚本执行失败' : '管理员脚本执行失败'}: ${stderrOutput.trim()}`));
++          return reject(new Error(`无法读取${interactive ? '交互式任务' : '管理员任务'}的输出文件: ${readErr.message}`));
++        }
++        const result = String(data).trim();
++        if (result === 'USER_CANCELLED') return resolve({ cancelled: true, output: interactive ? '用户取消了操作。' : '用户取消了管理员权限请求。' });
++        if (result.startsWith('ERROR:')) return reject(new Error(result.substring(6).trim()));
++        resolve({ cancelled: false, output: result });
++      });
++    });
++  });
++}
++
++// ---------------------------------------------------------------------------
++// 参数
++// ---------------------------------------------------------------------------
++
++function toBool(v) {
++  if (v === true || v === 1) return true;
++  if (v === false || v === 0 || v == null) return false;
++  return /^(true|1|yes|on)$/i.test(String(v).trim());
++}
++
++/** command → commands[] → command1..N（遇缺口停止，与旧版一致）；空串忽略 */
++function collectCommands(args) {
++  const list = [];
++  const push = (v) => {
++    if (v === undefined || v === null) return;
++    const s = typeof v === 'string' ? v : String(v);
++    if (s.trim() !== '') list.push(s);
++  };
++  if (Array.isArray(args.commands)) args.commands.forEach(push);
++  else push(args.commands);
++  push(args.command);
++  for (let i = 1; i < 1000; i++) {
++    if (args[`command${i}`] === undefined) break;
++    push(args[`command${i}`]);
++  }
++  return list;
++}
++
++/** 旧版按命令索引读取的布尔参数：requireAdmin / requireAdmin1 / requireAdmin2 … 任一为真即为真 */
++function anyArgBool(args, key) {
++  if (toBool(args[key])) return true;
++  for (let i = 1; i < 1000; i++) {
++    if (args[`command${i}`] === undefined) break;
++    if (toBool(args[`${key}${i}`])) return true;
++  }
++  return false;
++}
++
++const USAGE = [
++  `PowerShellExecutor v${PLUGIN_VERSION}（无状态一次性执行，无持久会话）`,
++  '未提供任何有效的 command 参数 (例如 command, command1, command2…) 或 action+taskId。',
++  '参数：command / command1..N（同进程顺序执行，变量可延续）、cwd、timeout(秒,≤600,默认 570)/timeoutMs、',
++  '      background、taskId、action(status|read|kill)、readBytes、maxOutputBytes、requireAdmin(单命令, UAC)、tool_password',
++  '      （旧写法 requireAdmin:"授权码" 同样当作授权码；布尔 true 仍走 UAC 提权通道）。',
++  '      returnMode / newSession 仍被接受但已无意义（每次调用都是全新进程）。'
++].join('\n');
++
++function metaOf(r) {
++  return {
++    status: r.status, exitCode: r.exitCode, durationMs: r.durationMs, truncated: !!r.truncated,
++    spillPath: r.spillPath || null, stdoutBytes: r.stdoutBytes, stderrBytes: r.stderrBytes,
++    requestId: r.requestId || null, taskId: r.taskId || null, taskStatus: r.taskStatus || null,
++    running: r.running === undefined ? null : !!r.running, pid: r.pid || null,
++    // 后台任务补充字段（供程序化消费，不必解析正文）：powershell 子进程 pid；action=kill 的 killed；错误类别；
++    // errorType=errorRecords 时带 errorCount / errorCounts（PowerShell 错误记录总数、逐命令条数；消息本体在正文）
++    childPid: r.childPid || null,
++    killed: typeof r.killed === 'boolean' ? r.killed : undefined,
++    errorType: r.errorType || undefined,
++    // 数量未知（ERR 标记行不完整）时内核给的是 null —— 原样带出，不和“没有错误记录”的字段缺省混为一谈
++    errorCount: Number.isInteger(r.errorCount) ? r.errorCount : (r.errorCount === null ? null : undefined),
++    errorCounts: Array.isArray(r.errorCounts) ? r.errorCounts : (r.errorCounts === null ? null : undefined),
++    // 逐命令退出码（同 errorCounts：只含实际执行过的命令；整批没跑 / 中止时内核给 null，原样带出）
++    exitCodes: Array.isArray(r.exitCodes) ? r.exitCodes : (r.exitCodes === null ? null : undefined),
++    // 被命令显式压掉、不计入 status 的错误另记 suppressedErrorCount / suppressedErrorCounts
++    suppressedErrorCount: Number.isInteger(r.suppressedErrorCount) && r.suppressedErrorCount > 0 ? r.suppressedErrorCount : undefined,
++    suppressedErrorCounts: Array.isArray(r.suppressedErrorCounts) && r.suppressedErrorCount > 0 ? r.suppressedErrorCounts : undefined
++  };
++}
++
++function buildText(r, commands, title) {
++  const lines = core.formatResult(r, `${title} (v${PLUGIN_VERSION})`).split('\n');
++  if (commands.length) lines.splice(2, 0, '--- commands ---', ...commands.map((c, i) => `[${i + 1}] ${c.length > 300 ? `${c.slice(0, 300)}…` : c}`));
++  return lines.join('\n');
++}
++
++/** 参数类错误（含 taskId 被占用）：正文 = 用法 + 错误；另给结构化 meta，程序化调用方不必解析正文 */
++function argError(e, args) {
++  const msg = String(e && e.message || e);
++  const busy = /已被运行中的任务占用/.test(msg) || /无法分配空闲的 taskId/.test(msg);
++  const meta = { status: 'error', errorType: busy ? 'taskIdBusy' : 'invalidArgument', error: msg.split('\n')[0], taskId: args.taskId == null ? null : String(args.taskId) };
++  return ok(`${USAGE}\n\n--- error ---\n${msg}`, meta);
++}
++
++function ok(text, meta) {
++  return meta ? { content: [{ type: 'text', text }], meta } : { content: [{ type: 'text', text }] };
++}
++
++// ---------------------------------------------------------------------------
++// 执行
++// ---------------------------------------------------------------------------
++
++function makeOnChunk(hooks) {
++  const sinks = [];
++  if (typeof hooks.onChunk === 'function') sinks.push(hooks.onChunk);
++  if (bridge.send) sinks.push(({ chunk }) => bridge.send(CH.data, chunk)); // payload 必须是字符串（GUI 契约）
++  if (!sinks.length) return null;
++  return (evt) => { for (const s of sinks) { try { s(evt); } catch (_) { /* ignore */ } } };
++}
++
++/** GUI 里用户自己敲的命令：同样走一次性内核，输出流回窗口 */
++async function runUserCommand(command) {
++  const cfg = core.loadConfig(PLUGIN_DIR, process.env);
++  const onChunk = makeOnChunk({});
++  let r;
++  try { r = await core.runCommand({ command, pluginDir: PLUGIN_DIR, config: cfg, onChunk }); }
++  catch (e) { if (bridge.send) bridge.send(CH.data, `\r\n${e.message}\r\n`); return; }
++  if (r.status !== 'success' && r.status !== 'error') {
++    if (bridge.send) bridge.send(CH.data, `\r\n${core.formatResult(r, 'PowerShell 执行结果').replace(/\r?\n/g, '\r\n')}\r\n`);
++  } else if (bridge.send) bridge.send(CH.data, '\r\n');
++}
++
++async function processToolCall(args = {}, hooks = {}) {
++  if (args === null || typeof args !== 'object' || Array.isArray(args)) args = {};
++  wireElectron();
++  const cfg = core.loadConfig(PLUGIN_DIR, process.env);
++
++  const commands = collectCommands(args);
++  const action = (args.action === undefined || args.action === null || args.action === '') ? undefined : String(args.action).trim().toLowerCase();
++  if (commands.length === 0 && !action) return ok(USAGE);
++
++  if (action && !commands.length) {
++    let r;
++    try { r = await core.runCommand({ action, taskId: args.taskId, readBytes: args.readBytes, pluginDir: PLUGIN_DIR, config: cfg }); }
++    catch (e) { if (e && e.isArgError) return argError(e, args); throw e; }
++    return ok(buildText(r, [], 'PowerShell 后台任务'), metaOf(r));
++  }
++
++  let background = toBool(args.background);
++  if (args.executionType !== undefined && args.executionType !== null && args.executionType !== '') {
++    const et = String(args.executionType).trim().toLowerCase();
++    if (et !== 'blocking' && et !== 'background') return ok(`${USAGE}\n\n--- error ---\n无效的参数 executionType="${args.executionType}"：必须是 "blocking" 或 "background"`);
++    background = background || et === 'background';
++  }
++
++  // --- 管理员路径（单命令；AdminConfirm.py 弹 UAC 并在确认后执行）---
++  const requireAdmin = anyArgBool(args, 'requireAdmin');
++  // 授权码：tool_password / password；旧客户端把授权码写在 requireAdmin（字符串，不是 true/1/yes/on）里的写法同样认
++  const requireAdminText = typeof args.requireAdmin === 'string' && args.requireAdmin.trim() && !/^(true|1|yes|on)$/i.test(args.requireAdmin.trim()) ? args.requireAdmin.trim() : undefined;
++  const password = args.tool_password !== undefined ? args.tool_password : (args.password !== undefined ? args.password : requireAdminText);
++  const noopNotes = [];
++  if (args.returnMode !== undefined) noopNotes.push(`returnMode=${args.returnMode} 已忽略（无状态一次性执行，每次只返回本次输出）`);
++  if (toBool(args.newSession)) noopNotes.push('newSession 已忽略（每次调用都是全新进程）');
++
++  const onChunk = makeOnChunk(hooks);
++  const streamHeader = (list) => { if (bridge.send) bridge.send(CH.data, `\r\n${list.length > 1 ? list.map((c, i) => `PS> ${c}`).join('\r\n') : `PS> ${list[0]}`}\r\n`); };
++
++  if (requireAdmin) {
++    if (commands.length > 1) return ok(`${USAGE}\n\n--- error ---\n管理员模式 (requireAdmin: true) 不支持执行多个命令链。`);
++    if (!bridge.adminRun) return ok(`=== PowerShell 管理员执行结果 (v${PLUGIN_VERSION}) ===\nstatus=error exit=n/a time=0ms\n--- error ---\n管理员执行通道不可用（需要 Electron 桌面环境与 AdminConfirm.py）`);
++    if (bridge.open) { try { bridge.open(); } catch (_) { /* ignore */ } }
++    const t0 = Date.now();
++    try {
++      const { cancelled, output } = await bridge.adminRun(commands[0]);
++      const text = `=== PowerShell 管理员执行结果 (v${PLUGIN_VERSION}) ===\nstatus=${cancelled ? 'cancelled' : 'success'} exit=n/a time=${Date.now() - t0}ms\n--- commands ---\n[1] ${commands[0]}\n--- stdout ---\n${cancelled ? output : (output && output.length ? output : '(empty)')}`;
++      return ok(text, { status: cancelled ? 'cancelled' : 'success', exitCode: null, durationMs: Date.now() - t0, admin: true });
++    } catch (e) {
++      return ok(`=== PowerShell 管理员执行结果 (v${PLUGIN_VERSION}) ===\nstatus=error exit=n/a time=${Date.now() - t0}ms\n--- commands ---\n[1] ${commands[0]}\n--- error ---\n${e.message}`, { status: 'error', exitCode: null, durationMs: Date.now() - t0, admin: true });
++    }
++  }
++
++  // --- 标准路径：共享内核一次性执行 ---
++  if (bridge.open) { try { bridge.open(); } catch (_) { /* ignore */ } }
++  const opts = { cwd: args.cwd, timeout: args.timeout, timeoutMs: args.timeoutMs, background, taskId: args.taskId, readBytes: args.readBytes, maxOutputBytes: args.maxOutputBytes, password, pluginDir: PLUGIN_DIR, config: cfg, onChunk };
++  if (commands.length === 1) opts.command = commands[0]; else opts.commands = commands;
++  if (!background && onChunk) streamHeader(commands);
++  let r;
++  try { r = await core.runCommand(opts); }
++  catch (e) { if (e && e.isArgError) return argError(e, args); throw e; }
++
++  // --- 需要授权：内核已判定但未执行 → 交给本机人类确认（AdminConfirm.py --interactive-auth 确认并执行）---
++  if (r.status === 'rejected' && r.needsAuth === true && !background) {
++    const reason = [...(r.auth || []).map((m) => `auth-required: ${m.command}`), ...(r.dynamic || []).map((m) => `dynamic: ${m.kind}${m.command ? ` ${m.command}` : ''}`)].join('; ');
++    if (!bridge.confirm) {
++      r.notes.push('需要授权但没有可用的交互确认通道（无桌面环境）：命令未执行；可改用 tool_password');
++      return ok(buildText(r, commands, 'PowerShell 执行结果'), metaOf(r));
++    }
++    const text = commands.join('\n');
++    const t0 = Date.now();
++    let res;
++    try { res = await bridge.confirm(text); }
++    catch (e) {
++      r.notes.push(`交互确认失败: ${e.message}`);
++      return ok(buildText(r, commands, 'PowerShell 执行结果'), metaOf(r));
++    }
++    if (res && res.cancelled) { r.notes.push('用户取消了授权，命令未执行'); return ok(buildText(r, commands, 'PowerShell 执行结果'), metaOf(r)); }
++    const out = (res && res.output) || '';
++    const title = 'PowerShell 执行结果（已由用户本机确认授权）';
++    const confirmed = {
++      status: 'success', exitCode: null, exitCodes: null, stdout: out, stderr: '', durationMs: Date.now() - t0, truncated: false,
++      spillPath: null, stdoutBytes: Buffer.byteLength(out, 'utf8'), stderrBytes: 0, pid: null, cwd: opts.cwd || null, requestId: r.requestId,
++      notes: [`授权原因: ${reason || 'auth-required'}`, '命令由 AdminConfirm.py 在用户确认后执行（非内核路径，无退出码）', ...noopNotes]
++    };
++    return ok(buildText(confirmed, commands, title), metaOf(confirmed));
++  }
++
++  if (noopNotes.length) r.notes.push(...noopNotes);
++  if (bridge.send) {
++    const summary = r.status === 'background'
++      ? `后台任务 ${r.taskId} 已启动 (pid=${r.pid || 'n/a'})，日志 ${r.logPath || ''}`
++      : (r.status !== 'success' && r.status !== 'error') ? core.formatResult(r, 'PowerShell 执行结果') : null;
++    bridge.send(CH.data, summary ? `${summary.replace(/\r?\n/g, '\r\n')}\r\n` : '\r\n');
++  }
++  return ok(buildText(r, commands, r.status === 'background' ? 'PowerShell 后台任务' : 'PowerShell 执行结果'), metaOf(r));
++}
++
++// ---------------------------------------------------------------------------
++// 生命周期
++// ---------------------------------------------------------------------------
++
++function cleanup() {
++  for (const [channel, fn] of ipcHandlers) { try { electron.ipcMain.removeListener(channel, fn); } catch (_) { /* ignore */ } }
++  ipcHandlers.length = 0;
++  if (settingsWatcher) { try { settingsWatcher.close(); } catch (_) { /* ignore */ } settingsWatcher = null; }
++  if (guiWindow && !guiWindow.isDestroyed()) {
++    guiWindow.removeAllListeners('closed');
++    try { guiWindow.close(); } catch (_) { try { guiWindow.destroy(); } catch (_) { /* ignore */ } }
++  }
++  guiWindow = null;
++  try { core.killAll(); } catch (_) { /* ignore */ } // 只结束本内核记录在案的前台子进程；后台任务放行
++  bridge.send = null;
++  bridge.open = null;
++  wired = false;
++}
++
++module.exports = { processToolCall, cleanup, PLUGIN_VERSION, USAGE, collectCommands, _setBridge, _bridge: bridge };
+diff --git a/VCPDistributedServer/Plugin/PowerShellExecutor/config.env b/VCPDistributedServer/Plugin/PowerShellExecutor/config.env
+index 0cd5e15..8db7b78 100644
+--- a/VCPDistributedServer/Plugin/PowerShellExecutor/config.env
++++ b/VCPDistributedServer/Plugin/PowerShellExecutor/config.env
+@@ -7,19 +7,19 @@ POWERSHELL_RETURN_MODE=delta
+ 
+ # PowerShellExecutor 插件安全配置
+ 
+-# --- 完全禁止的指令 ---
+-# 列出完全禁止的指令中的关键字。
+-# 注意：新版本使用智能检查机制，能够区分命令关键字和路径内容。
+-# 例如：路径 "H:\Down\APK\platform-tools-latest-windows\platform-tools" 中的 "rm" 不会被误判。
+-# 只有当关键字作为独立的命令或参数出现时才会被阻止。
+-# 请用英文逗号 "," 分隔多个关键字。
+-# 示例: FORBIDDEN_COMMANDS=rm,del,format,rmdir,Remove-Item -Recurse -Force C:\
+-FORBIDDEN_COMMANDS=rm,del,format,rmdir
++# --- 完全禁止的指�?---
++# 列出完全禁止的指令中的关键字�?
++# 注意：新版本使用智能检查机制，能够区分命令关键字和路径内容�?
++# 例如：路�?"H:\Down\APK\platform-tools-latest-windows\platform-tools" 中的 "rm" 不会被误判�?
++# 只有当关键字作为独立的命令或参数出现时才会被阻止�?
++# 请用英文逗号 "," 分隔多个关键字�?
++# 示例: FORBIDDEN_COMMANDS=,Remove-Item -Recurse -Force C:\
++FORBIDDEN_COMMANDS=
+ 
+-# --- 需要管理员授权的指令 ---
+-# 列出需要管理员验证码 (requireAdmin) 才能执行的指令中的关键字。
+-# 注意：智能检查机制同样适用于授权检查，路径中的关键字不会触发授权要求。
+-# 只有当关键字作为独立的命令或参数出现时才需要授权。
+-# 请用英文逗号 "," 分隔多个关键字。
++# --- 需要管理员授权的指�?---
++# 列出需要管理员验证�?(requireAdmin) 才能执行的指令中的关键字�?
++# 注意：智能检查机制同样适用于授权检查，路径中的关键字不会触发授权要求�?
++# 只有当关键字作为独立的命令或参数出现时才需要授权�?
++# 请用英文逗号 "," 分隔多个关键字�?
+ # 示例: AUTH_REQUIRED_COMMANDS=net,shutdown,restart,New-Item
+-AUTH_REQUIRED_COMMANDS=net,shutdown,restart,Remove-Item,Clear-Content
+\ No newline at end of file
++AUTH_REQUIRED_COMMANDS=
+\ No newline at end of file
+diff --git a/VCPDistributedServer/Plugin/PowerShellExecutor/plugin-manifest.json b/VCPDistributedServer/Plugin/PowerShellExecutor/plugin-manifest.json
+index 29304d2..052b869 100644
+--- a/VCPDistributedServer/Plugin/PowerShellExecutor/plugin-manifest.json
++++ b/VCPDistributedServer/Plugin/PowerShellExecutor/plugin-manifest.json
+@@ -1,25 +1,26 @@
+-{
+-  "manifestVersion": "1.0.0",
+-  "name": "PowerShellExecutor",
+-  "version": "1.0.0",
+-  "displayName": "PowerShell命令执行器",
+-  "description": "一个允许AI执行PowerShell命令并返回其输出的插件。支持阻塞式、后台式以及管理员权限执行。注意：后台式或管理员权限执行会打开一个新的PowerShell窗口，且不会将执行结果直接返回VCP，只会返回任务提交状态。",
+-  "author": "Your Name",
+-  "pluginType": "hybridservice",
+-  "entryPoint": {
+-    "type": "nodejs",
+-    "script": "PowerShellExecutor.js"
+-  },
+-  "communication": {
+-    "protocol": "direct",
+-    "timeout": 600000
+-  },
+-  "capabilities": {
+-    "invocationCommands": [
+-      {
+-        "commandIdentifier": "PowerShellExecutor",
+-        "description": "在一个持久化的PowerShell会话中执行命令。此工具维护一个长期活动的PowerShell窗口，允许连续操作。\n参数:\n- command (字符串, 必需): 要在PowerShell会话中执行的命令。\n- requireAdmin (布尔值, 可选): 如果为 true，将尝试以管理员权限启动一个全新的PowerShell会话。这会向用户显示一个GUI确认对话框。默认为 false。\n- newSession (布尔值, 可选): 如果为 true，将强制关闭当前的PowerShell会话（如果存在）并启动一个全新的会话。这对于重置环境或从错误状态中恢复非常有用。默认为 false。\n- returnMode (字符串, 可选): 控制返回内容的模式。'delta' (默认) 只返回最新命令的输出；'full' 返回整个终端窗口的当前内容。此参数可覆盖在config.env中设置的默认值。\n\n标准调用格式:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」PowerShellExecutor「末」,\ncommand:「始」cd $env:USERPROFILE/Desktop; ls「末」\n<<<[END_TOOL_REQUEST]>>>\n\n启动新会话并请求管理员权限:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」PowerShellExecutor「末」,\ncommand:「始」Get-Process -Name 'winlogon'「末」,\nrequireAdmin:「始」true「末」,\nnewSession:「始」true「末」\n<<<[END_TOOL_REQUEST]>>>"
+-      }
+-    ]
+-  }
+-}
+\ No newline at end of file
++{
++  "manifestVersion": "1.0.0",
++  "name": "PowerShellExecutor",
++  "version": "3.0.0",
++  "displayName": "PowerShell命令执行器（分布式）",
++  "description": "一个允许AI执行PowerShell命令并返回其输出的插件（v3.0.0，无状态一次性执行，与 VCPToolBox 版共用同一内核）。每次调用新起一个 Windows PowerShell 5.1 进程（不再是持久会话），命令先经 AST 语法与安全检查再以 UTF-8 字节级一致的方式执行；Electron 查看窗口实时流式显示输出。错误即数据：成功、非零退出、超时（默认 570 秒）、语法错误、被拒绝、后台任务都以文本 status=… exit=… time=…ms 返回。需要授权的命令会弹出本机人工确认窗口（AdminConfirm.py），无人确认则不执行；requireAdmin 走 UAC 提权路径。",
++  "author": "Your Name",
++  "pluginType": "hybridservice",
++  "requiresAdmin": false,
++  "entryPoint": {
++    "type": "nodejs",
++    "script": "PowerShellExecutor.js"
++  },
++  "communication": {
++    "protocol": "direct",
++    "timeout": 600000
++  },
++  "capabilities": {
++    "invocationCommands": [
++      {
++        "commandIdentifier": "PowerShellExecutor",
++        "description": "调用此工具在用户电脑上执行 PowerShell 命令并返回输出。每次调用都是全新的一次性进程（无持久会话，cd/变量不会跨调用保留）；命令先经 AST 语法与安全检查，再以 UTF-8 字节级一致的方式执行，输出同步流式显示在桌面查看窗口。\n所有命令级结果都以文本返回：status=success|error|timeout|syntax|rejected|background、exit=退出码、time=耗时；命中 FORBIDDEN_COMMANDS 的命令永不执行；需要授权的命令（AUTH_REQUIRED_COMMANDS 或 iex、& 调用、Start-Process、cmd/powershell 等动态执行形态）会弹出本机确认窗口，用户确认后才执行，取消或无人值守则不执行。\n参数:\n- command (字符串, 必需): 要执行的 PowerShell 命令。多命令可用 command1, command2, …，在同一进程内顺序执行，变量可延续。\n- cwd (字符串, 可选): 工作目录，默认用户主目录。\n- timeout (数字, 可选): 超时秒数，默认 570，最大 600；也可用 timeoutMs 毫秒。超时后整棵进程树被结束并返回已捕获的部分输出（status=timeout）。\n- background (布尔值, 可选): true 时 detached 后台运行、无超时，立即返回 taskId。\n- taskId (字符串, 可选): 后台任务 id，不传自动生成。\n- action (字符串, 可选): 'status' | 'read' | 'kill'，配合 taskId 管理后台任务；read 返回日志尾部 readBytes 字节。\n- readBytes (整数, 可选): action=read 时读取的尾部字节数，默认 8192。\n- maxOutputBytes (整数, 可选): stdout/stderr 各自的保留上限，默认 262144；超出部分写入 spill 文件（truncated=true spill=<路径>）。\n- requireAdmin (布尔值, 可选): true 时弹 UAC 以管理员身份执行（仅支持单个 command，不支持多命令链）。\n- tool_password (字符串, 可选): 验证码；与 DECRYPTED_AUTH_CODE 一致时跳过人工确认窗口直接执行授权命令。\n- returnMode / newSession (可选): 兼容旧版保留，已无意义（每次调用都是全新进程）。\n调用格式:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」PowerShellExecutor「末」,\ncommand:「始」cd $env:USERPROFILE/Desktop; ls「末」\n<<<[END_TOOL_REQUEST]>>>\n\n管理员执行示例（UAC 确认，单个命令）:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」PowerShellExecutor「末」,\ncommand:「始」Get-Process -Name 'winlogon'「末」,\nrequireAdmin:「始」true「末」\n<<<[END_TOOL_REQUEST]>>>\n\n多命令示例（同进程，变量延续）:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」PowerShellExecutor「末」,\ncommand1:「始」$x = Get-Date「末」,\ncommand2:「始」$x.AddDays(1)「末」\n<<<[END_TOOL_REQUEST]>>>\n\n后台执行与读取:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」PowerShellExecutor「末」,\ncommand:「始」Start-Sleep 600「末」,\nbackground:「始」true「末」,\ntaskId:「始」bg-job-1「末」\n<<<[END_TOOL_REQUEST]>>>\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」PowerShellExecutor「末」,\naction:「始」read「末」,\ntaskId:「始」bg-job-1「末」,\nreadBytes:「始」8192「末」\n<<<[END_TOOL_REQUEST]>>>\n\n指定工作目录与超时:\n<<<[TOOL_REQUEST]>>>\ntool_name:「始」PowerShellExecutor「末」,\ncommand:「始」git status「末」,\ncwd:「始」D:\\VCP「末」,\ntimeout:「始」120「末」\n<<<[END_TOOL_REQUEST]>>>"
++      }
++    ]
++  }
++}
+diff --git a/VCPHumanToolBox/main.js b/VCPHumanToolBox/main.js
+index bfe5036..25f082b 100644
+--- a/VCPHumanToolBox/main.js
++++ b/VCPHumanToolBox/main.js
+@@ -2,6 +2,12 @@
+ // 这是一个独立的Electron入口，用于启动人类工具箱。
+ 
+ const { app, BrowserWindow, ipcMain, Menu, dialog, clipboard, nativeImage, globalShortcut } = require('electron');
++
++// 禁用 GPU 相关问题
++app.commandLine.appendSwitch('disable-gpu');
++app.commandLine.appendSwitch('disable-software-rasterizer');
++app.commandLine.appendSwitch('no-sandbox');
++app.disableHardwareAcceleration();
+ const path = require('path');
+ const fs = require('fs');
+ const http = require('http');
+diff --git a/VchatManager/main.js b/VchatManager/main.js
+index 65f0a0e..eef3798 100644
+--- a/VchatManager/main.js
++++ b/VchatManager/main.js
+@@ -2,6 +2,12 @@ const { app, BrowserWindow, ipcMain } = require('electron');
+ const path = require('path');
+ const fs = require('fs').promises;
+ 
++// 禁用 GPU 相关问题
++app.commandLine.appendSwitch('disable-gpu');
++app.commandLine.appendSwitch('disable-software-rasterizer');
++app.commandLine.appendSwitch('no-sandbox');
++app.disableHardwareAcceleration();
++
+ // Define the path to the shared AppData directory, which is one level above VchatManager
+ const sharedAppDataPath = path.join(__dirname, '../AppData');
+ 
+diff --git a/main.html b/main.html
+index 154f05e..6dbb9ad 100755
+--- a/main.html
++++ b/main.html
+@@ -15,6 +15,7 @@
+     <link rel="stylesheet" href="style.css">
+     <link rel="stylesheet" href="Flowlockmodules/flowlock.css">
+     <link rel="stylesheet" href="Promptmodules/prompt-modules.css">
++    <link rel="stylesheet" href="styles/glm-usage.css"> <!-- GLM Coding Plan 用量油表卡片 -->
+     <link rel="stylesheet" href="vendor/katex.min.css" crossorigin="anonymous">
+     <script defer src="vendor/katex.min.js" crossorigin="anonymous"></script>
+     <script defer src="vendor/auto-render.min.js" crossorigin="anonymous"></script>
+@@ -102,6 +103,26 @@
+                     -->
+                     </ul>
+                 </div>
++                <!-- v0.3.6 GLM Coding Plan 用量油表: 位于创建Agent/创建Group按钮正上方, 数据源 守岸人桥 /api/usage -->
++                <div id="glmUsageCard">
++                    <div class="gu-head">
++                        <span class="gu-title">
++                            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none"
++                                stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
++                                aria-hidden="true">
++                                <path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"></path>
++                            </svg>
++                            GLM 油表
++                        </span>
++                        <span class="gu-right">
++                            <span class="gu-level" id="glmUsageLevel">—</span>
++                            <button class="gu-refresh" id="glmUsageRefresh" title="强制刷新油表">↻</button>
++                        </span>
++                    </div>
++                    <div class="gu-body">
++                        <div class="gu-loading">油表读取中…</div>
++                    </div>
++                </div>
+                 <div class="sidebar-actions">
+                     <button id="createNewAgentBtn" class="sidebar-button create-agent-btn small-button">
+                         <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"
+@@ -555,6 +576,14 @@
+                             <rect x="9" y="2" width="6" height="13" rx="3"></rect>
+                         </svg>
+                     </button>
++                    <button id="openMABtn" class="header-button" title="MA 渗透助手（调用 Kali 工具链）"
++                        style="margin-right: 5px;">
++                        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none"
++                            stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
++                            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"></path>
++                            <path d="m9 12 2 2 4-4"></path>
++                        </svg>
++                    </button>
+                 </div>
+             </header>
+             <div class="chat-messages-container">
+@@ -875,6 +904,14 @@
+                                     <label for="vcpLogKey">VCP WebSocket鉴权 Key:</label>
+                                     <input type="password" id="vcpLogKey" name="vcpLogKey">
+                                 </div>
++                                <div class="settings-form-group">
++                                    <label for="maBaseUrl">MA 渗透助手地址:</label>
++                                    <input type="url" id="maBaseUrl" name="maBaseUrl"
++                                        placeholder="http://192.168.233.10:8501">
++                                    <small style="color: var(--text-secondary); margin-top: 5px; display: block;">
++                                        MA 服务地址（通常部署在 Kali Linux 上）。点击标题栏盾牌按钮可打开 MA 界面。
++                                    </small>
++                                </div>
+                                 <div class="settings-form-group">
+                                     <label>网络笔记路径:</label>
+                                     <div id="networkNotesPathsContainer"
+@@ -1938,6 +1975,7 @@
+     <script src="Flowlockmodules/flowlock.js"></script>
+     <script src="Flowlockmodules/flowlock-integration.js"></script>
+     <script type="module" src="renderer.js" defer></script>
++<script src="glm-usage.js" defer></script> <!-- GLM Coding Plan 用量油表卡片 -->
+ 
+     <!-- User Emoticon Panel -->
+     <div id="emoticonPanel" class="emoticon-panel"></div>
+diff --git a/main.js b/main.js
+index 736e327..673f930 100644
+--- a/main.js
++++ b/main.js
+@@ -13,6 +13,12 @@ require = function (id) {
+ };
+ 
+ const { app, BrowserWindow, ipcMain, nativeTheme, globalShortcut, screen, clipboard, shell, dialog, protocol, Tray, Menu } = require('electron'); // Added screen, clipboard, and shell
++
++// 禁用 GPU 相关问题
++app.commandLine.appendSwitch('disable-gpu');
++app.commandLine.appendSwitch('disable-software-rasterizer');
++app.commandLine.appendSwitch('no-sandbox');
++app.disableHardwareAcceleration();
+ const path = require('path');
+ const crypto = require('crypto');
+ const fs = require('fs-extra'); // Using fs-extra for convenience
+diff --git a/modules/event-listeners.js b/modules/event-listeners.js
+index 256bfcd..0cd1ad9 100644
+--- a/modules/event-listeners.js
++++ b/modules/event-listeners.js
+@@ -15,6 +15,7 @@ export function setupEventListeners(deps) {
+         currentItemActionBtn, clearNotificationsBtn, openForumBtn, toggleNotificationsBtn,
+         notificationsSidebar, agentSearchInput, minimizeToTrayBtn, addNetworkPathBtn,
+         openTranslatorBtn, openNotesBtn, openMusicBtn, openCanvasBtn, toggleAssistantBtn,
++        openMABtn,
+         leftSidebar, toggleSidebarBtn,
+         enableContextSanitizerCheckbox, contextSanitizerDepthContainer, seamFixer,
+ 
+@@ -1210,6 +1211,42 @@ export function setupEventListeners(deps) {
+         });
+     }
+ 
++    // MA 渗透助手按钮 - 打开 MA UI 窗口
++    // 左键: 打开 MA UI（使用默认地址或从全局设置读取）
++    // 右键: 让用户输入 MA 服务地址
++    if (openMABtn) {
++        openMABtn.addEventListener('click', async () => {
++            if (chatAPI?.openMAWindow) {
++                // 从全局设置读取 MA 服务地址，默认 http://127.0.0.1:8501
++                let maUrl = 'http://192.168.233.10:8501';
++                try {
++                    const settings = await chatAPI.getGlobalSettings?.();
++                    if (settings?.maBaseUrl) {
++                        maUrl = settings.maBaseUrl;
++                    }
++                } catch (e) {
++                    // 忽略，使用默认地址
++                }
++                chatAPI.openMAWindow(maUrl);
++            } else {
++                console.warn('[Renderer] chatAPI.openMAWindow is not available.');
++                uiHelperFunctions.showToastNotification('无法打开 MA 渗透助手：功能不可用。', 'error');
++            }
++        });
++
++        openMABtn.addEventListener('contextmenu', async (e) => {
++            e.preventDefault();
++            const newUrl = await uiHelperFunctions.showPrompt?.(
++                '请输入 MA 渗透助手服务地址',
++                'MA 服务地址',
++                'http://127.0.0.1:8501'
++            );
++            if (newUrl && chatAPI?.openMAWindow) {
++                chatAPI.openMAWindow(newUrl);
++            }
++        });
++    }
++
+     if (toggleNotificationsBtn && notificationsSidebar) {
+         toggleNotificationsBtn.addEventListener('click', () => {
+             chatAPI.sendToggleNotificationsSidebar();
+diff --git a/modules/global-settings-manager.js b/modules/global-settings-manager.js
+index e019e2e..1c1fc32 100644
+--- a/modules/global-settings-manager.js
++++ b/modules/global-settings-manager.js
+@@ -99,6 +99,7 @@ export async function handleSaveGlobalSettings(e, deps) {
+         enableContextSanitizer: document.getElementById('enableContextSanitizer').checked,
+         contextSanitizerDepth: parseInt(document.getElementById('contextSanitizerDepth').value, 10) || 0,
+         enableAiMessageButtons: document.getElementById('enableAiMessageButtons').checked,
++        maBaseUrl: document.getElementById('maBaseUrl')?.value?.trim() || 'http://192.168.233.10:8501',
+     };
+ 
+     // 处理规则模式选择
+diff --git a/modules/ipc/assistantHandlers.js b/modules/ipc/assistantHandlers.js
+index edbcddb..1d8d85c 100644
+--- a/modules/ipc/assistantHandlers.js
++++ b/modules/ipc/assistantHandlers.js
+@@ -1,13 +1,13 @@
+ // modules/ipc/assistantHandlers.js
+ 
+-const { ipcMain, BrowserWindow, screen, nativeTheme, globalShortcut } = require('electron');
+-const path = require('path');
+-const fs = require('fs-extra');
+-const { getAgentConfigById } = require('./agentHandlers');
+-const { createRustAssistantAdapter } = require('../assistant/assistant-rust-adapter');
+-const windowService = require('../services/windowService');
+-const WINDOW_APP_IDS = require('../services/windowAppIds');
+-const { PRELOAD_ROLES, resolveProjectPreload } = require('../services/preloadPaths');
++const { ipcMain, BrowserWindow, screen, nativeTheme, globalShortcut } = require('electron');
++const path = require('path');
++const fs = require('fs-extra');
++const { getAgentConfigById } = require('./agentHandlers');
++const { createRustAssistantAdapter } = require('../assistant/assistant-rust-adapter');
++const windowService = require('../services/windowService');
++const WINDOW_APP_IDS = require('../services/windowAppIds');
++const { PRELOAD_ROLES, resolveProjectPreload } = require('../services/preloadPaths');
+ 
+ let assistantWindow = null;
+ let assistantBarWindow = null;
+@@ -46,28 +46,28 @@ let runtimeFallbackTrace = {
+ };
+ 
+ const ASSISTANT_RUNTIME_CACHE_TTL_MS = 1500;
+-let assistantRuntimeCache = {
+-    settings: null,
+-    settingsLoadedAt: 0,
++let assistantRuntimeCache = {
++    settings: null,
++    settingsLoadedAt: 0,
+     settingsMtimeMs: 0,
+     agentId: null,
+     agentConfig: null,
+-    agentConfigLoadedAt: 0
+-};
+-
+-function buildAssistantNotePayload(selectionText, isDarkTheme) {
+-    return {
+-        title: `来自划词笔记：${selectionText.substring(0, 20)}...`,
+-        content: selectionText,
+-        theme: isDarkTheme ? 'dark' : 'light'
+-    };
+-}
+-
+-async function sendAssistantNoteToNotesWindow(selectionText, isDarkTheme, sendPayload = windowService.sendPayload) {
+-    const data = buildAssistantNotePayload(selectionText, isDarkTheme);
+-    await sendPayload(WINDOW_APP_IDS.NOTES, data, { timeoutMs: 10000 });
+-    return data;
+-}
++    agentConfigLoadedAt: 0
++};
++
++function buildAssistantNotePayload(selectionText, isDarkTheme) {
++    return {
++        title: `来自划词笔记：${selectionText.substring(0, 20)}...`,
++        content: selectionText,
++        theme: isDarkTheme ? 'dark' : 'light'
++    };
++}
++
++async function sendAssistantNoteToNotesWindow(selectionText, isDarkTheme, sendPayload = windowService.sendPayload) {
++    const data = buildAssistantNotePayload(selectionText, isDarkTheme);
++    await sendPayload(WINDOW_APP_IDS.NOTES, data, { timeoutMs: 10000 });
++    return data;
++}
+ 
+ function getRustAssistantConfigPath() {
+     return path.join(__dirname, '..', '..', 'AppData', 'rust-assistant-config.json');
+@@ -321,7 +321,10 @@ function processSelectedText(selectionData) {
+                     assistantBarWindow.setPosition(finalX, finalY);
+                     
+                     // 6. 最后显示窗口（此时内容已加载）
+-                    assistantBarWindow.showInactive();
++                    assistantBarWindow.show();
++                    assistantBarWindow.setAlwaysOnTop(true, 'pop-up-menu');
++                    assistantBarWindow.setVisibleOnAllWorkspaces(true);
++                    assistantBarWindow.moveTop();
+                     lastAssistantBarShownAt = Date.now();
+                     console.log('[Assistant] Assistant bar shown at', finalX, finalY);
+                 } else {
+@@ -759,12 +762,16 @@ function startGlobalMouseListener() {
+     if (mouseListener) return;
+     try {
+         const { GlobalKeyboardListener } = require('node-global-key-listener');
+-        mouseListener = new GlobalKeyboardListener();
++        mouseListener = new GlobalKeyboardListener({
++            windows: {
++                onError: (err) => {
++                    console.warn('[Assistant] GlobalKeyListener process error (WinKeyServer.exe may be missing):', err?.message || err);
++                    mouseListener = null;
++                }
++            }
++        });
+         
+-        // 监听鼠标按键事件（左键、右键、中键）
+-        // 注意：node-global-key-listener 虽然名字是 Keyboard，但实际上也可以捕获鼠标事件
+         mouseListener.addListener((e) => {
+-            // 检查是否是鼠标按键按下事件
+             const isMouseDown = e.state === 'DOWN' && (
+                 e.name === 'MOUSE LEFT' || 
+                 e.name === 'MOUSE RIGHT' || 
+@@ -777,7 +784,6 @@ function startGlobalMouseListener() {
+                 hideBarTimeout = setTimeout(() => {
+                     const shouldHide = (Date.now() - lastAssistantBarShownAt) >= ASSISTANT_BAR_HIDE_GRACE_MS;
+                     if (shouldHide && assistantBarWindow && !assistantBarWindow.isDestroyed() && assistantBarWindow.isVisible()) {
+-                        // 检查鼠标点击位置是否在助手栏窗口内
+                         try {
+                             const cursorPos = screen.getCursorScreenPoint();
+                             const barBounds = assistantBarWindow.getBounds();
+@@ -792,17 +798,20 @@ function startGlobalMouseListener() {
+                                 hideAssistantBarWithAnimation('global-mouse-down');
+                             }
+                         } catch (boundsError) {
+-                            // 如果无法获取边界，直接隐藏
+                             console.log('[Assistant] Hiding bar (bounds check failed)');
+                             hideAssistantBarWithAnimation('global-mouse-down');
+                         }
+                     }
+                 }, ASSISTANT_BAR_GLOBAL_HIDE_DELAY_MS);
+             }
++        }).catch((err) => {
++            console.warn('[Assistant] GlobalKeyListener spawn failed (WinKeyServer.exe may be missing):', err?.message || err);
++            mouseListener = null;
+         });
+         console.log('[Assistant] Global mouse listener started');
+     } catch (error) {
+         console.error('[Assistant] Failed to start global mouse listener:', error);
++        mouseListener = null;
+     }
+ }
+ 
+@@ -819,6 +828,7 @@ function prepareAssistantBarForShow() {
+             bar.style.transition = 'opacity 0.2s ease-in-out, transform 0.2s ease-in-out';
+             bar.style.opacity = '1';
+             bar.style.transform = 'none';
++            bar.style.pointerEvents = 'auto';
+         })();
+     `, true).catch(() => {});
+ }
+@@ -848,6 +858,7 @@ function hideAssistantBarWithAnimation(reason = 'unknown') {
+             bar.style.transition = 'opacity 0.2s ease-in-out, transform 0.2s ease-in-out';
+             bar.style.opacity = '0';
+             bar.style.transform = 'translateY(10px)';
++            bar.style.pointerEvents = 'none';
+             return true;
+         })();
+     `, true).then((animated) => {
+@@ -988,9 +999,9 @@ function createAssistantBarWindow() {
+         resizable: false,
+         movable: true,
+         skipTaskbar: true,
+-        focusable: false,
++        focusable: true,
+         webPreferences: {
+-                preload: resolveProjectPreload(path.join(__dirname, '..', '..'), PRELOAD_ROLES.CHAT),
++                preload: resolveProjectPreload(path.join(__dirname, '..', '..'), PRELOAD_ROLES.CHAT),
+             contextIsolation: true,
+         }
+     });
+@@ -1038,7 +1049,7 @@ function createAssistantWindow(data) {
+         frame: false,
+         ...(process.platform === 'darwin' ? {} : { titleBarStyle: 'hidden' }),
+         webPreferences: {
+-                preload: resolveProjectPreload(path.join(__dirname, '..', '..'), PRELOAD_ROLES.CHAT),
++                preload: resolveProjectPreload(path.join(__dirname, '..', '..'), PRELOAD_ROLES.CHAT),
+             contextIsolation: true,
+             nodeIntegration: false,
+         },
+@@ -1232,10 +1243,10 @@ async function initialize(options) {
+         
+         if (action === 'note') {
+             try {
+-                await sendAssistantNoteToNotesWindow(
+-                    lastProcessedSelection,
+-                    nativeTheme.shouldUseDarkColors
+-                );
++                await sendAssistantNoteToNotesWindow(
++                    lastProcessedSelection,
++                    nativeTheme.shouldUseDarkColors
++                );
+             } catch (error) {
+                 console.error('[Assistant] Error creating note from assistant action:', error);
+             }
+@@ -1255,27 +1266,27 @@ async function initialize(options) {
+     });
+ }
+ 
+-module.exports = {
+-    initialize,
+-    startSelectionListener,
+-    stopSelectionListener,
+-    getSelectionListenerStatus: () => selectionListenerActive || (listenerAdapter ? listenerAdapter.isActive() : false),
+-    getAssistantWindows: () => ({ assistantWindow, assistantBarWindow }),
+-    hideAssistantBarAndStopListener,
+-    stopMouseListener: () => {
+-        if (mouseListener) {
+-            try {
+-                mouseListener.kill();
+-                console.log('[Assistant] Global mouse listener killed.');
+-            } catch (e) {
+-                console.error('[Assistant] Error killing mouse listener on quit:', e);
+-            } finally {
+-                mouseListener = null;
+-            }
+-        }
+-    },
+-    __test: {
+-        buildAssistantNotePayload,
+-        sendAssistantNoteToNotesWindow
+-    }
+-};
++module.exports = {
++    initialize,
++    startSelectionListener,
++    stopSelectionListener,
++    getSelectionListenerStatus: () => selectionListenerActive || (listenerAdapter ? listenerAdapter.isActive() : false),
++    getAssistantWindows: () => ({ assistantWindow, assistantBarWindow }),
++    hideAssistantBarAndStopListener,
++    stopMouseListener: () => {
++        if (mouseListener) {
++            try {
++                mouseListener.kill();
++                console.log('[Assistant] Global mouse listener killed.');
++            } catch (e) {
++                console.error('[Assistant] Error killing mouse listener on quit:', e);
++            } finally {
++                mouseListener = null;
++            }
++        }
++    },
++    __test: {
++        buildAssistantNotePayload,
++        sendAssistantNoteToNotesWindow
++    }
++};
+diff --git a/modules/ipc/windowHandlers.js b/modules/ipc/windowHandlers.js
+index 2cd8a89..d0059e5 100644
+--- a/modules/ipc/windowHandlers.js
++++ b/modules/ipc/windowHandlers.js
+@@ -257,6 +257,86 @@ function initialize(mainWindow, openChildWindows) {
+         await windowService.open(WINDOW_APP_IDS.TASK);
+     });
+ 
++    // --- MA 渗透助手窗口 ---
++    // 加载 MA FastAPI 服务的 UI（通常运行在 Kali Linux 上，端口 8501）
++    let maWindowInstance = null;
++    ipcMain.on('open-ma-window', (event, maUrl) => {
++        if (maWindowInstance && !maWindowInstance.isDestroyed()) {
++            if (!maWindowInstance.isVisible()) {
++                maWindowInstance.show();
++            }
++            maWindowInstance.focus();
++            return;
++        }
++
++        const targetUrl = maUrl || 'http://127.0.0.1:8501';
++
++        const maWindow = new BrowserWindow({
++            width: 1400,
++            height: 900,
++            minWidth: 1000,
++            minHeight: 700,
++            title: 'MA 渗透助手',
++            modal: false,
++            frame: true,
++            webPreferences: {
++                contextIsolation: true,
++                nodeIntegration: false,
++                // MA UI 是独立的 FastAPI 服务，不需要 VCP preload
++            },
++            icon: path.join(__dirname, '../../assets/icon.png'),
++            show: false,
++        });
++
++        maWindowInstance = maWindow;
++        maWindow.setMenu(null);
++
++        maWindow.loadURL(targetUrl);
++
++        // 页面加载失败时显示错误提示
++        maWindow.webContents.on('did-fail-load', (event, errorCode, errorDescription, validatedURL) => {
++            const errorHtml = `<!DOCTYPE html>
++<html lang="zh-CN"><head><meta charset="UTF-8"><style>
++  body { font-family: -apple-system, sans-serif; display:flex; align-items:center; justify-content:center; height:100vh; margin:0; background:#1a1a2e; color:#e0e0e0; }
++  .card { text-align:center; max-width:500px; padding:40px; background:#16213e; border-radius:16px; border:1px solid #e94560; }
++  h1 { color:#e94560; font-size:24px; margin-bottom:16px; }
++  p { color:#a0a0b0; line-height:1.8; }
++  .url { color:#f0c040; font-family:monospace; background:#0f3460; padding:4px 8px; border-radius:4px; }
++  .step { text-align:left; margin:8px 0; }
++  .retry { display:inline-block; margin-top:20px; padding:10px 24px; background:#e94560; color:#fff; border:none; border-radius:8px; cursor:pointer; font-size:14px; }
++  .retry:hover { background:#c73e54; }
++</style></head><body>
++<div class="card">
++  <h1>MA 渗透助手无法连接</h1>
++  <p>无法加载 <span class="url">${validatedURL}</span></p>
++  <p style="color:#e94560;">${errorDescription} (${errorCode})</p>
++  <div class="step">
++    <p>请检查：</p>
++    <p>1. MA 服务是否已启动？<br><span class="url">python server.py</span> （默认端口 8501）</p>
++    <p>2. 网络是否可达？<br><span class="url">curl ${validatedURL}/api/health</span></p>
++    <p>3. 右键 VCPChat 标题栏盾牌按钮可修改地址</p>
++  </div>
++  <button class="retry" onclick="location.reload()">重新加载</button>
++</div>
++</body></html>`;
++            maWindow.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(errorHtml)}`);
++        });
++
++        maWindow.once('ready-to-show', () => {
++            maWindow.show();
++        });
++
++        openChildWindows.push(maWindow);
++
++        maWindow.on('closed', () => {
++            const index = openChildWindows.indexOf(maWindow);
++            if (index > -1) {
++                openChildWindows.splice(index, 1);
++            }
++            maWindowInstance = null;
++        });
++    });
++
+     ipcHandlersRegistered = true;
+ }
+ 
+diff --git a/package-lock.json b/package-lock.json
+index 015619f..387e8ba 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -1,13 +1,12 @@
+ {
+   "name": "vcp-chat-desktop",
+-  "version": "1.0.0",
++  "version": "4.4.2",
+   "lockfileVersion": 3,
+   "requires": true,
+   "packages": {
+     "": {
+       "name": "vcp-chat-desktop",
+-      "version": "1.0.0",
+-      "hasInstallScript": true,
++      "version": "4.4.2",
+       "license": "MIT",
+       "dependencies": {
+         "@3d-dice/dice-box": "^1.1.4",
+@@ -45,7 +44,6 @@
+         "pdf-poppler": "^0.2.1",
+         "portfinder": "^1.0.37",
+         "puppeteer": "^24.15.0",
+-        "selection-hook": "^0.9.23",
+         "sharp": "^0.34.2",
+         "stylelint": "^16.25.0",
+         "tesseract.js": "^6.0.1",
+@@ -63,6 +61,9 @@
+         "electron-builder": "^26.0.12",
+         "node-addon-api": "^8.3.1",
+         "node-gyp": "^11.4.2"
++      },
++      "optionalDependencies": {
++        "electron-edge-js": "^38.0.0"
+       }
+     },
+     "node_modules/@3d-dice/dice-box": {
+@@ -156,8 +157,7 @@
+       "version": "5.57.1",
+       "resolved": "https://registry.npmjs.org/@babylonjs/core/-/core-5.57.1.tgz",
+       "integrity": "sha512-k8U+SFPVGvHgeNr651nxZL26iVCmTzjmRrdbQa0BGas+lg8PIV/tfhN4uTeWWQeRFLvjbkcHA5qD8x/Xk3EpMQ==",
+-      "license": "Apache-2.0",
+-      "peer": true
++      "license": "Apache-2.0"
+     },
+     "node_modules/@babylonjs/loaders": {
+       "version": "5.57.1",
+@@ -219,7 +219,6 @@
+       "resolved": "https://registry.npmjs.org/keyv/-/keyv-5.5.4.tgz",
+       "integrity": "sha512-eohl3hKTiVyD1ilYdw9T0OiB4hnjef89e3dMYKz+mVKDzj+5IteTseASUsOB+EU9Tf6VNTCjDePcP6wkDGmLKQ==",
+       "license": "MIT",
+-      "peer": true,
+       "dependencies": {
+         "@keyv/serialize": "^1.1.1"
+       }
+@@ -326,7 +325,6 @@
+         }
+       ],
+       "license": "MIT",
+-      "peer": true,
+       "engines": {
+         "node": ">=18"
+       },
+@@ -371,7 +369,6 @@
+         }
+       ],
+       "license": "MIT",
+-      "peer": true,
+       "engines": {
+         "node": ">=18"
+       }
+@@ -746,6 +743,7 @@
+       "dev": true,
+       "license": "BSD-2-Clause",
+       "optional": true,
++      "peer": true,
+       "dependencies": {
+         "cross-dirname": "^0.1.0",
+         "debug": "^4.3.4",
+@@ -1970,7 +1968,6 @@
+       "resolved": "https://registry.npmjs.org/acorn/-/acorn-8.15.0.tgz",
+       "integrity": "sha512-NZyJarBfL7nWwIq+FDL6Zp/yHEhePMNnnJ0y3qfieCrmNvYct8uvtiV41UvlSe6apAfk0fY1FbWx+NwfmpvtTg==",
+       "license": "MIT",
+-      "peer": true,
+       "bin": {
+         "acorn": "bin/acorn"
+       },
+@@ -2001,7 +1998,6 @@
+       "resolved": "https://registry.npmjs.org/ajv/-/ajv-6.14.0.tgz",
+       "integrity": "sha512-IWrosm/yrn43eiKqkfkHis7QioDleaXQHdDVPKg0FSwwd/DuvyX79TZnFOnYpB7dcsFAMmtFztZuXPDvSePkFw==",
+       "license": "MIT",
+-      "peer": true,
+       "dependencies": {
+         "fast-deep-equal": "^3.1.1",
+         "fast-json-stable-stringify": "^2.0.0",
+@@ -3524,7 +3520,8 @@
+       "integrity": "sha512-+R08/oI0nl3vfPcqftZRpytksBXDzOUveBq/NBVx0sUp1axwzPQrKinNx5yd5sxPu8j1wIy8AfnVQ+5eFdha6Q==",
+       "dev": true,
+       "license": "MIT",
+-      "optional": true
++      "optional": true,
++      "peer": true
+     },
+     "node_modules/cross-spawn": {
+       "version": "7.0.6",
+@@ -3825,8 +3822,7 @@
+       "version": "0.0.1464554",
+       "resolved": "https://registry.npmjs.org/devtools-protocol/-/devtools-protocol-0.0.1464554.tgz",
+       "integrity": "sha512-CAoP3lYfwAGQTaAXYvA6JZR0fjGUb7qec1qf4mToyoH2TZgUFeIqYcjh6f9jNuhHfuZiEdH+PONHYrLhRQX6aw==",
+-      "license": "BSD-3-Clause",
+-      "peer": true
++      "license": "BSD-3-Clause"
+     },
+     "node_modules/diff-match-patch": {
+       "version": "1.0.5",
+@@ -3893,7 +3889,6 @@
+       "integrity": "sha512-glMJgnTreo8CFINujtAhCgN96QAqApDMZ8Vl1r8f0QT8QprvC1UCltV4CcWj20YoIyLZx6IUskaJZ0NV8fokcg==",
+       "dev": true,
+       "license": "MIT",
+-      "peer": true,
+       "dependencies": {
+         "app-builder-lib": "26.8.1",
+         "builder-util": "26.8.1",
+@@ -4081,6 +4076,16 @@
+       "integrity": "sha512-I88TYZWc9XiYHRQ4/3c5rjjfgkjhLyW2luGIheGERbNQ6OY7yTybanSpDXZa8y7VUP9YmDcYa+eyq4ca7iLqWA==",
+       "license": "MIT"
+     },
++    "node_modules/edge-cs": {
++      "name": "@agracio/edge-cs",
++      "version": "1.3.7",
++      "resolved": "https://registry.npmmirror.com/@agracio/edge-cs/-/edge-cs-1.3.7.tgz",
++      "integrity": "sha512-sFwGCGmoa9JdODegeDFJL4IH6N8IgDobxbS31BiXaiOdf8bC7EyHigFp0WYRKhIgK72E9nLnNwiRJRMO/AYGdg==",
++      "optional": true,
++      "engines": {
++        "node": ">= 0.8"
++      }
++    },
+     "node_modules/ee-first": {
+       "version": "1.1.1",
+       "resolved": "https://registry.npmjs.org/ee-first/-/ee-first-1.1.1.tgz",
+@@ -4176,6 +4181,21 @@
+         "node": ">=12"
+       }
+     },
++    "node_modules/electron-edge-js": {
++      "version": "38.0.0",
++      "resolved": "https://registry.npmmirror.com/electron-edge-js/-/electron-edge-js-38.0.0.tgz",
++      "integrity": "sha512-LN0PtcZqlCu9U1hbB1yKtLxLPEGRpzF10qa59cC5ttBqhfICgOFY90nvOjVgXLq0QU37v5t/5juWIBUXh94BQQ==",
++      "hasInstallScript": true,
++      "optional": true,
++      "dependencies": {
++        "edge-cs": "npm:@agracio/edge-cs@^1.3.7",
++        "nan": "^2.23.0"
++      },
++      "engines": {
++        "node": ">=16.0.0",
++        "npm": ">=8.0.0"
++      }
++    },
+     "node_modules/electron-publish": {
+       "version": "26.8.1",
+       "resolved": "https://registry.npmjs.org/electron-publish/-/electron-publish-26.8.1.tgz",
+@@ -4215,6 +4235,7 @@
+       "dev": true,
+       "hasInstallScript": true,
+       "license": "MIT",
++      "peer": true,
+       "dependencies": {
+         "@electron/asar": "^3.2.1",
+         "debug": "^4.1.1",
+@@ -4235,6 +4256,7 @@
+       "integrity": "sha512-YJDaCJZEnBmcbw13fvdAM9AwNOJwOzrE4pqMqBq5nFiEqXUqHwlK4B+3pUw6JNvfSPtX05xFHtYy/1ni01eGCw==",
+       "dev": true,
+       "license": "MIT",
++      "peer": true,
+       "dependencies": {
+         "graceful-fs": "^4.1.2",
+         "jsonfile": "^4.0.0",
+@@ -4250,6 +4272,7 @@
+       "integrity": "sha512-m6F1R3z8jjlf2imQHS2Qez5sjKWQzbuuhuJ/FKYFRZvPE3PuHcSMVZzfsLhGVOkfd20obL5SWEBew5ShlquNxg==",
+       "dev": true,
+       "license": "MIT",
++      "peer": true,
+       "optionalDependencies": {
+         "graceful-fs": "^4.1.6"
+       }
+@@ -4260,6 +4283,7 @@
+       "integrity": "sha512-rBJeI5CXAlmy1pV+617WB9J63U6XcazHHF2f2dbJix4XzpUF0RS3Zbj0FGIOCAva5P/d/GBOYaACQ1w+0azUkg==",
+       "dev": true,
+       "license": "MIT",
++      "peer": true,
+       "engines": {
+         "node": ">= 4.0.0"
+       }
+@@ -4450,7 +4474,6 @@
+       "resolved": "https://registry.npmjs.org/eslint/-/eslint-9.39.1.tgz",
+       "integrity": "sha512-BhHmn2yNOFA9H9JmmIVKJmd288g9hrVRDkdoIgRCRuSySRUHH7r/DI6aAXW9T1WwUuY3DFgrcaqB+deURBLR5g==",
+       "license": "MIT",
+-      "peer": true,
+       "dependencies": {
+         "@eslint-community/eslint-utils": "^4.8.0",
+         "@eslint-community/regexpp": "^4.12.1",
+@@ -6159,7 +6182,6 @@
+       "integrity": "sha512-ekilCSN1jwRvIbgeg/57YFh8qQDNbwDb9xT/qu2DAHbFFZUicIl4ygVaAvzveMhMVr3LnpSKTNnwt8PoOfmKhQ==",
+       "devOptional": true,
+       "license": "MIT",
+-      "peer": true,
+       "bin": {
+         "jiti": "lib/jiti-cli.mjs"
+       }
+@@ -7019,6 +7041,12 @@
+         "node": ">=18"
+       }
+     },
++    "node_modules/nan": {
++      "version": "2.26.2",
++      "resolved": "https://registry.npmmirror.com/nan/-/nan-2.26.2.tgz",
++      "integrity": "sha512-0tTvBTYkt3tdGw22nrAy50x7gpbGCCFH3AFcyS5WiUu7Eu4vWlri1woE6qHBSfy11vksDqkiwjOnlR7WV8G1Hw==",
++      "optional": true
++    },
+     "node_modules/nanoid": {
+       "version": "3.3.11",
+       "resolved": "https://registry.npmjs.org/nanoid/-/nanoid-3.3.11.tgz",
+@@ -7145,9 +7173,8 @@
+     },
+     "node_modules/node-global-key-listener": {
+       "version": "0.3.0",
+-      "resolved": "https://registry.npmjs.org/node-global-key-listener/-/node-global-key-listener-0.3.0.tgz",
++      "resolved": "https://registry.npmmirror.com/node-global-key-listener/-/node-global-key-listener-0.3.0.tgz",
+       "integrity": "sha512-yWB1OFrDlzXYm3+hYcE8xOscvclpBAQGXcBnc2ytenFLkZfxFipuCwhuIIlIKVtwBuDRkdXJVZMqN99cPVBFFA==",
+-      "license": "MIT",
+       "dependencies": {
+         "sudo-prompt": "^9.2.1"
+       }
+@@ -7177,17 +7204,6 @@
+         "node": "^18.17.0 || >=20.5.0"
+       }
+     },
+-    "node_modules/node-gyp-build": {
+-      "version": "4.8.4",
+-      "resolved": "https://registry.npmjs.org/node-gyp-build/-/node-gyp-build-4.8.4.tgz",
+-      "integrity": "sha512-LA4ZjwlnUblHVgq0oBF3Jl/6h/Nvs5fzBLwdEF4nuxnFdsfajde4WfxtJr3CaiH+F6ewcIB/q4jQ4UzPyid+CQ==",
+-      "license": "MIT",
+-      "bin": {
+-        "node-gyp-build": "bin.js",
+-        "node-gyp-build-optional": "optional.js",
+-        "node-gyp-build-test": "build-test.js"
+-      }
+-    },
+     "node_modules/node-gyp/node_modules/@npmcli/fs": {
+       "version": "4.0.0",
+       "resolved": "https://registry.npmjs.org/@npmcli/fs/-/fs-4.0.0.tgz",
+@@ -8061,7 +8077,6 @@
+         }
+       ],
+       "license": "MIT",
+-      "peer": true,
+       "dependencies": {
+         "nanoid": "^3.3.11",
+         "picocolors": "^1.1.1",
+@@ -8108,7 +8123,6 @@
+       "resolved": "https://registry.npmjs.org/postcss-selector-parser/-/postcss-selector-parser-7.1.0.tgz",
+       "integrity": "sha512-8sLjZwK0R+JlxlYcTuVnyT2v+htpdrjDOKuMcOVdYjt52Lh8hWRYpxBPoKx/Zg+bcjc3wx6fmQevMmUztS/ccA==",
+       "license": "MIT",
+-      "peer": true,
+       "dependencies": {
+         "cssesc": "^3.0.0",
+         "util-deprecate": "^1.0.2"
+@@ -8130,6 +8144,7 @@
+       "dev": true,
+       "license": "MIT",
+       "optional": true,
++      "peer": true,
+       "dependencies": {
+         "commander": "^9.4.0"
+       },
+@@ -8147,6 +8162,7 @@
+       "dev": true,
+       "license": "MIT",
+       "optional": true,
++      "peer": true,
+       "engines": {
+         "node": "^12.20.0 || >=14"
+       }
+@@ -8708,19 +8724,6 @@
+         "node": ">=10"
+       }
+     },
+-    "node_modules/selection-hook": {
+-      "version": "0.9.23",
+-      "resolved": "https://registry.npmjs.org/selection-hook/-/selection-hook-0.9.23.tgz",
+-      "integrity": "sha512-A6xJKWDSk0hMrYKXDFIyX6zk+MBPHyisUDf74QcOpuCMfxwzE+Fes6PO2MVvnhd0SUtJ8bvIXoh0dcCbjftaXw==",
+-      "hasInstallScript": true,
+-      "license": "MIT",
+-      "dependencies": {
+-        "node-gyp-build": "^4.8.4"
+-      },
+-      "engines": {
+-        "node": ">=18.0.0"
+-      }
+-    },
+     "node_modules/semver": {
+       "version": "7.7.2",
+       "resolved": "https://registry.npmjs.org/semver/-/semver-7.7.2.tgz",
+@@ -9441,10 +9444,9 @@
+     },
+     "node_modules/sudo-prompt": {
+       "version": "9.2.1",
+-      "resolved": "https://registry.npmjs.org/sudo-prompt/-/sudo-prompt-9.2.1.tgz",
++      "resolved": "https://registry.npmmirror.com/sudo-prompt/-/sudo-prompt-9.2.1.tgz",
+       "integrity": "sha512-Mu7R0g4ig9TUuGSxJavny5Rv0egCEtpZRNMrZaYS1vxkiIxGiGUwoezU3LazIQ+KE04hTrTfNPgxU5gzi7F5Pw==",
+-      "deprecated": "Package no longer supported. Contact Support at https://www.npmjs.com/support for more info.",
+-      "license": "MIT"
++      "deprecated": "Package no longer supported. Contact Support at https://www.npmjs.com/support for more info."
+     },
+     "node_modules/sumchecker": {
+       "version": "3.0.1",
+@@ -9662,6 +9664,7 @@
+       "integrity": "sha512-yYrrsWnrXMcdsnu/7YMYAofM1ktpL5By7vZhf15CrXijWWrEYZks5AXBudalfSWJLlnen/QUJUB5aoB0kqZUGA==",
+       "dev": true,
+       "license": "MIT",
++      "peer": true,
+       "dependencies": {
+         "mkdirp": "^0.5.1",
+         "rimraf": "~2.6.2"
+@@ -9702,6 +9705,7 @@
+       "integrity": "sha512-9T9UjW3r0UW5c1Q7GTwllptXwhvYmEzFhzMfZ9H7FQWt+uZePjZPjBP/W1ZEyZ1twGWom5/56TF4lPcqjnDHcg==",
+       "dev": true,
+       "license": "MIT",
++      "peer": true,
+       "dependencies": {
+         "balanced-match": "^1.0.0",
+         "concat-map": "0.0.1"
+@@ -9714,6 +9718,7 @@
+       "deprecated": "Old versions of glob are not supported, and contain widely publicized security vulnerabilities, which have been fixed in the current version. Please update. Support for old versions may be purchased (at exorbitant rates) by contacting i@izs.me",
+       "dev": true,
+       "license": "ISC",
++      "peer": true,
+       "dependencies": {
+         "fs.realpath": "^1.0.0",
+         "inflight": "^1.0.4",
+@@ -9735,6 +9740,7 @@
+       "integrity": "sha512-VgjWUsnnT6n+NUk6eZq77zeFdpW2LWDzP6zFGrCbHXiYNul5Dzqk2HHQ5uFH2DNW5Xbp8+jVzaeNt94ssEEl4w==",
+       "dev": true,
+       "license": "ISC",
++      "peer": true,
+       "dependencies": {
+         "brace-expansion": "^1.1.7"
+       },
+@@ -9748,6 +9754,7 @@
+       "integrity": "sha512-FP+p8RB8OWpF3YZBCrP5gtADmtXApB5AMLn+vdyA+PyxCjrCs00mjyUozssO33cwDeT3wNGdLxJ5M//YqtHAJw==",
+       "dev": true,
+       "license": "MIT",
++      "peer": true,
+       "dependencies": {
+         "minimist": "^1.2.6"
+       },
+@@ -9762,6 +9769,7 @@
+       "deprecated": "Rimraf versions prior to v4 are no longer supported",
+       "dev": true,
+       "license": "ISC",
++      "peer": true,
+       "dependencies": {
+         "glob": "^7.1.3"
+       },
+@@ -9920,7 +9928,6 @@
+       "integrity": "sha512-5gTmgEY/sqK6gFXLIsQNH19lWb4ebPDLA4SdLP7dsWkIXHWlG66oPuVvXSGFPppYZz8ZDZq0dYYrbHfBCVUb1Q==",
+       "dev": true,
+       "license": "MIT",
+-      "peer": true,
+       "engines": {
+         "node": ">=12"
+       },
+@@ -10605,8 +10612,7 @@
+       "resolved": "https://registry.npmjs.org/xterm/-/xterm-5.3.0.tgz",
+       "integrity": "sha512-8QqjlekLUFTrU6x7xck1MsPzPA571K5zNqWm0M0oroYEWVOptZ0+ubQSkQ3uxIEhcIHRujJy6emDWX4A7qyFzg==",
+       "deprecated": "This package is now deprecated. Move to @xterm/xterm instead.",
+-      "license": "MIT",
+-      "peer": true
++      "license": "MIT"
+     },
+     "node_modules/xterm-addon-fit": {
+       "version": "0.8.0",
+diff --git a/package.json b/package.json
+index 912aad2..56dbf0e 100644
+--- a/package.json
++++ b/package.json
+@@ -4,9 +4,9 @@
+   "description": "一个为VCP服务器打造的AI聊天桌面客户端",
+   "main": "main.js",
+   "scripts": {
+-    "start": "electron .",
+-    "start:desktop": "electron . --desktop-only",
+-    "start:rag-observer": "electron . --rag-observer-only",
++    "start": "electron . --no-sandbox --disable-gpu --disable-software-rasterizer",
++    "start:desktop": "electron . --desktop-only --no-sandbox --disable-gpu --disable-software-rasterizer",
++    "start:rag-observer": "electron . --rag-observer-only --no-sandbox --disable-gpu --disable-software-rasterizer",
+     "pack": "electron-builder --dir",
+     "dist": "electron-builder"
+   },
+@@ -26,7 +26,7 @@
+     "node-addon-api": "^8.3.1",
+     "node-gyp": "^11.4.2"
+   },
+-  "dependencies": {
++  "dependencies": {
+     "@3d-dice/dice-box": "^1.1.4",
+     "animejs": "^4.0.2",
+     "axios": "^1.10.0",
+@@ -69,30 +69,30 @@
+     "tmp": "^0.2.5",
+     "trash": "^9.0.0",
+     "turndown": "^7.2.1",
+-    "ws": "^8.17.0",
+-    "xterm": "^5.3.0",
+-    "xterm-addon-fit": "^0.8.0"
+-  },
+-  "optionalDependencies": {
+-    "electron-edge-js": "^38.0.0"
+-  },
+-  "build": {
++    "ws": "^8.17.0",
++    "xterm": "^5.3.0",
++    "xterm-addon-fit": "^0.8.0"
++  },
++  "optionalDependencies": {
++    "electron-edge-js": "^38.0.0"
++  },
++  "build": {
+     "appId": "com.vcp.chatdesktop",
+     "productName": "VCP聊天客户端",
+     "files": [
+-      "main.js",
+-      "preload.js",
+-      "preloads/**/*",
+-      "renderer.js",
++      "main.js",
++      "preload.js",
++      "preloads/**/*",
++      "renderer.js",
+       "main.html",
+       "image-viewer.html",
+       "text-viewer.html",
+-      "style.css",
+-      "assets/",
+-      "modules/**/*",
+-      "vendor/**/*",
+-      "node_modules/**/*"
+-    ],
++      "style.css",
++      "assets/",
++      "modules/**/*",
++      "vendor/**/*",
++      "node_modules/**/*"
++    ],
+     "directories": {
+       "buildResources": "assets"
+     },
+diff --git a/preloads/chat.js b/preloads/chat.js
+index b67afa4..1e24431 100644
+--- a/preloads/chat.js
++++ b/preloads/chat.js
+@@ -159,6 +159,7 @@ function createCatalog(ops) {
+         openDiceWindow: query(() => ops.invoke('open-dice-window')),
+         openCanvasWindow: query(() => ops.invoke('open-canvas-window')),
+         openDesktopWindow: query(() => ops.invoke('open-desktop-window')),
++        openMAWindow: command((maUrl) => ops.send('open-ma-window', maUrl)),
+ 
+         // Chat/app shell APIs
+         getAgents: query(() => ops.invoke('get-agents')),
+@@ -462,6 +463,7 @@ const ALLOWED_KEYS = [
+     "openMusicWindow",
+     "openCanvasWindow",
+     "openDesktopWindow",
++    "openMAWindow",
+     "loadForumConfig",
+     "saveForumConfig",
+     "getAgents",
+diff --git a/renderer.js b/renderer.js
+index 3fd6c7c..30a0bae 100755
+--- a/renderer.js
++++ b/renderer.js
+@@ -1105,6 +1105,7 @@ import { setupEventListeners } from './modules/event-listeners.js';
+             openNotesBtn: document.getElementById('openNotesBtn'),
+             openMusicBtn: document.getElementById('openMusicBtn'),
+             openCanvasBtn: document.getElementById('openCanvasBtn'),
++            openMABtn: document.getElementById('openMABtn'),
+             toggleAssistantBtn,
+             voiceChatBtn: document.getElementById('voiceChatBtn'),
+             enableContextSanitizerCheckbox: document.getElementById('enableContextSanitizer'),
+diff --git a/styles/themes.css b/styles/themes.css
+index 83aaa13..e3bbe7d 100644
+--- a/styles/themes.css
++++ b/styles/themes.css
+@@ -1,66 +1,67 @@
+ /*
+- * styles/themes/themesCodeIDE.css
++ * styles/themes/themes熊熊假日.css
+  * Curated by Coco for Professor Ryan
+- * Code IDE Theme - 代码编辑器风格
+- * A clean, professional theme inspired by modern IDEs.
++ * Bear's Holiday Theme
++ * A cheerful and cozy theme inspired by summer fun and quiet nights.
+  */
+ 
+ /* * =================================================================
+- * Dark Theme: Code Dark (代码深色)
+- * Inspired by VS Code and modern IDE aesthetics.
+- * Black, Gray, and IDE Yellow color scheme.
++ * Dark Theme: Forest Night (静谧林夜)
++ * Inspired by bears camping by a fire in a dark forest.
++ * A cozy, serene, and warm theme.
+  * =================================================================
+  */
+ :root {
+-    /* --- Wallpaper --- */
+-    --chat-wallpaper-dark: url('../assets/wallpaper/code-dark.jpeg');
++    /* --- Wallpaper Interface --- */
++    --chat-wallpaper-dark: url('../assets/wallpaper/forest_night.jpg');
+ 
+     /* --- Base Colors --- */
+-    --primary-bg: #1a1d23;
+-    --secondary-bg: #252830;
+-    --tertiary-bg: #1e2127;
+-    --accent-bg: #2c313a;
+-    --border-color: #3e4451;
+-    --input-bg: #21252b;
+-    --panel-bg-dark: rgba(37, 40, 48, 0.8);
++    --primary-bg: #1a2a30;      /* 主背景 - 深青蓝色 */
++    --secondary-bg: #2c3e4a;    /* 侧边栏/面板背景 - 石板灰蓝 */
++    --tertiary-bg: #121e23;     /* 聊天区背景 - 近黑的深蓝 */
++    --accent-bg: #3a506b;       /* 悬停/选中背景 - 柔和钢蓝 */
++    --border-color: #3a506b;    /* 边框颜色 */
++    --input-bg: #222e35;        /* 输入框背景 */
+ 
+-    /* --- Text Colors --- */
+-    --primary-text: #b5bfd1;
+-    --secondary-text: #586374;
+-    --highlight-text: #E5C07B;
+-    --text-on-accent: #1a1d23;
+-    --placeholder-text: #5c6370;
+-    --quoted-text: #E5C07B;
+-    --user-text: #abb2bf;
+-    --agent-text: #abb2bf;
++    --panel-bg-dark: rgba(44, 62, 74, 0.8); /* 基于--secondary-bg，增加80%不透明度 */
+ 
+-    /* --- Bubble Colors --- */
+-    --user-bubble-bg: rgba(229, 192, 123, 0.12);
+-    --assistant-bubble-bg: rgba(255, 255, 255, 0.06);
++    /* --- Text Colors --- */
++    --primary-text: #e8e8e8;    /* 主要文字 - 熊熊的米白色 */
++    --secondary-text: #a0b8c8;  /* 次要/标题文字 - 柔和天空蓝 */
++    --highlight-text: #ffcb77;  /* 高亮文字 - 温暖的篝火黄 */
++    --text-on-accent: #ffffff;  /* 在强调色背景上的文字 */
++    --placeholder-text: #6a7f8e; /* 输入框占位文字 */
++    --quoted-text: #fd9e54;     /* 引用文本颜色 - 温暖的篝火橙 */
++    --user-text: #e8e8e8;       /* 用户气泡文字 - 米白 */
++    --agent-text: #e8e8e8;      /* Agent气泡文字 - 米白 */
++
++    /* --- Bubble Colors (Frosted Glass Ready) --- */
++    --user-bubble-bg: rgba(145, 109, 51, 0.573); /* 用户气泡 - 篝火黄 - 半透明 */
++    --assistant-bubble-bg: rgba(44, 62, 74, 0.577); /* AI气泡 - 深石板灰蓝 - 半透明 */
+ 
+     /* --- UI Element Colors --- */
+-    --button-bg: #E5C07B;
+-    --button-hover-bg: #d9b56f;
+-    --danger-color: #e06c75;
+-    --danger-hover-bg: #d45a62;
+-    --success-color: #98c379;
+-    --notification-bg: #252830;
+-    --notification-header-bg: #2c313a;
+-    --notification-border: #E5C07B;
+-    --tool-bubble-bg: rgba(229, 192, 123, 0.08);
+-    --tool-bubble-border: #E5C07B;
++    --button-bg: #3a506b;           /* 按钮背景 - 柔和钢蓝 */
++    --button-hover-bg: #4a657a;      /* 按钮悬停 - 略亮的钢蓝 */
++    --danger-color: #e57373;        /* 危险操作 - 柔和红 */
++    --danger-hover-bg: #ef5350;
++    --success-color: #70c1b3;       /* 成功操作 - 森林的青绿色 */
++    --notification-bg: #2f3f4d;
++    --notification-header-bg: #34495e;
++    --notification-border: #ffcb77;
++    --tool-bubble-bg: rgba(58, 80, 107, 0.2); /* VCP工具调用气泡背景 - 半透明钢蓝 */
++    --tool-bubble-border: #ffcb77; /* VCP工具调用气泡边框 - 篝火黄 */
+ 
+     /* --- Scrollbar --- */
+-    --scrollbar-track: rgba(30, 33, 39, 0.6);
+-    --scrollbar-thumb: rgba(229, 192, 123, 0.4);
+-    --scrollbar-thumb-hover: rgba(229, 192, 123, 0.6);
++    --scrollbar-track: rgba(44, 62, 74, 0.5);
++    --scrollbar-thumb: rgba(100, 120, 130, 0.7);
++    --scrollbar-thumb-hover: rgba(120, 140, 150, 0.6);
+ 
+-    /* --- Shimmer Effect --- */
+-    --shimmer-color-transparent: rgba(171, 178, 191, 0.3);
+-    --shimmer-color-highlight: rgba(229, 192, 123, 0.6);
++    /* --- Shimmer Effect for Loading --- */
++    --shimmer-color-transparent: rgba(232, 232, 232, 0.408);
++    --shimmer-color-highlight: rgba(232, 232, 232, 0.923);
+ 
+-    /* --- Text Shadow --- */
+-    --panel-text-shadow: 0 1px 3px rgba(0, 0, 0, 0.5);
++    /* --- Text Shadow for Frosted Panels --- */
++    --panel-text-shadow: 0 1px 2px rgba(0, 0, 0, 0.5);
+ 
+     /* --- Unified Panel Background --- */
+     --panel-bg: var(--panel-bg-dark);
+@@ -74,67 +75,113 @@ body {
+ }
+ 
+ /* * =================================================================
+- * Light Theme: Code Light (代码浅色)
+- * Clean and professional light theme.
+- * Inspired by light IDE color schemes.
++ * Light Theme: Watermelon Day (西瓜假日)
++ * Inspired by bears playing in a watermelon pool.
++ * A bright, cheerful, and summery theme.
+  * =================================================================
+  */
+ body.light-theme {
++    /* Wallpaper and background properties */
+     background-image: var(--chat-wallpaper-light);
+     background-size: cover;
+     background-position: center;
+     background-attachment: fixed;
+-
+-    /* --- Wallpaper --- */
+-    --chat-wallpaper-light: url('../assets/wallpaper/code-light.jpeg');
++    /* --- Wallpaper Interface --- */
++    --chat-wallpaper-light: url('../assets/wallpaper/watermelon_day.jpg');
+ 
+     /* --- Base Colors --- */
+-    --primary-bg: #f5f3ed;
+-    --secondary-bg: #ffffff;
+-    --tertiary-bg: #fafaf8;
+-    --accent-bg: #e8e6e0;
+-    --border-color: #d4d2cc;
+-    --input-bg: #ffffff;
+-    --panel-bg-light: rgba(255, 255, 255, 0.5);
++    --primary-bg: #b9dbb9d5;      /* 主背景 - 柔和薄荷绿 */
++    --secondary-bg: #a2cccbcc;    /* 侧边栏 - 白色 */
++    --tertiary-bg: #cff3fbe8;     /* 聊天区 - 浅天蓝色 */
++    --accent-bg: #d0e8ef;       /* 悬停/选中背景 */
++    --border-color: #d0e8ef;    /* 边框 */
++    --input-bg: #ffffff;        /* 输入框 */
++
++    --panel-bg-light: rgba(255, 255, 255, 0.85); /* 基于--secondary-bg，增加85%不透明度 */
+ 
+     /* --- Text Colors --- */
+-    --primary-text: #383a42;
+-    --secondary-text: #9ca0a4;
+-    --highlight-text: #4b6f85;
+-    --text-on-accent: #ffffff;
+-    --placeholder-text: #9ca0a4;
+-    --quoted-text: #4b6f85;
+-    --user-text: #383a42;
+-    --agent-text: #383a42;
++    --primary-text: #3d405b;    /* 主要文字 - 深灰紫，像西瓜籽 */
++    --secondary-text: #5c8d89;  /* 次要/标题文字 - 鼠尾草绿 */
++    --highlight-text: #f25f5c;  /* 高亮文字 - 西瓜红 */
++    --text-on-accent: #ffffff;  /* 强调背景文字 */
++    --placeholder-text: #a0aab3; /* 占位文字 */
++    --quoted-text: #4a90e2;     /* 引用文字 - 阳伞蓝 */
++    --user-text: #3d405b;       /* 用户气泡文字 - 深灰紫 */
++    --agent-text: #3d405b;      /* Agent气泡文字 - 深灰紫 */
+ 
+     /* --- Bubble Colors --- */
+-    --user-bubble-bg: rgba(75, 111, 133, 0.08);
+-    --assistant-bubble-bg: rgba(255, 255, 255, 0.35);
++    --user-bubble-bg: rgba(236, 202, 202, 0.488); /* 用户气泡 - 西瓜红 - 半透明 */
++    --assistant-bubble-bg: rgba(233, 255, 233, 0.525); /* AI气泡 - 柔和薄荷绿 - 半透明 */
+ 
+     /* --- UI Element Colors --- */
+-    --button-bg: #4b6f85;
+-    --button-hover-bg: #3d5a6d;
+-    --danger-color: #e45649;
+-    --danger-hover-bg: #d44437;
+-    --success-color: #50a14f;
+-    --notification-bg: #f5f3ed;
+-    --notification-header-bg: #ffffff;
+-    --notification-border: #4b6f85;
+-    --tool-bubble-bg: rgba(75, 111, 133, 0.06);
+-    --tool-bubble-border: #4b6f85;
++    --button-bg: #f25f5c;           /* 按钮 - 西瓜红 */
++    --button-hover-bg: #e04b48;     /* 按钮悬停 - 深一点的红 */
++    --danger-color: #e74c3c;        /* 危险色 - 红色 */
++    --danger-hover-bg: #c0392b;
++    --success-color: #70c1b3;       /* 成功色 - 清新绿，像西瓜皮 */
++    --notification-bg: #e8f4f8;
++    --notification-header-bg: #f0f0f0;
++    --notification-border: #f25f5c;
++    --tool-bubble-bg: rgba(224, 230, 235, 0.1); /* VCP工具调用气泡背景 - 半透明浅灰 */
++    --tool-bubble-border: #f25f5c; /* VCP工具调用气泡边框 - 西瓜红 */
+ 
+     /* --- Scrollbar --- */
+-    --scrollbar-track: rgba(212, 210, 204, 0.5);
+-    --scrollbar-thumb: rgba(75, 111, 133, 0.4);
+-    --scrollbar-thumb-hover: rgba(75, 111, 133, 0.6);
++    --scrollbar-track: rgba(200, 200, 200, 0.7);
++    --scrollbar-thumb: rgba(150, 150, 150, 0.8);
++    --scrollbar-thumb-hover: rgba(120, 120, 120, 0.6);
+ 
+     /* --- Shimmer Effect --- */
+-    --shimmer-color-transparent: rgba(56, 58, 66, 0.2);
+-    --shimmer-color-highlight: rgba(75, 111, 133, 0.4);
++    --shimmer-color-transparent: rgba(61, 64, 91, 0.04);
++    --shimmer-color-highlight: rgba(61, 64, 91, 0.08);
+ 
+-    /* --- Text Shadow --- */
++    /* --- Text Shadow for Frosted Panels --- */
+     --panel-text-shadow: none;
+ 
+     /* --- Unified Panel Background --- */
+     --panel-bg: var(--panel-bg-light);
+ }
++
++/* * =================================================================
++ * Enhanced Frosted Glass Effect
++ * 增强磨砂玻璃效果 - 小灵特制
++ * =================================================================
++ */
++
++/* 为聊天气泡添加更强的磨砂玻璃效果 */
++.message-bubble {
++    backdrop-filter: blur(12px) saturate(120%);
++    -webkit-backdrop-filter: blur(12px) saturate(120%);
++    border: 1px solid rgba(255, 255, 255, 0.18);
++    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.1);
++    transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
++}
++
++/* 悬停时的微妙发光效果 */
++.message-bubble:hover {
++    backdrop-filter: blur(16px) saturate(130%);
++    -webkit-backdrop-filter: blur(16px) saturate(130%);
++    transform: translateY(-1px);
++    box-shadow: 0 12px 40px rgba(0, 0, 0, 0.15);
++}
++
++/* 为工具调用气泡添加特殊效果 */
++.tool-bubble {
++    backdrop-filter: blur(10px) saturate(110%);
++    -webkit-backdrop-filter: blur(10px) saturate(110%);
++    border: 1px solid var(--tool-bubble-border);
++    background: var(--tool-bubble-bg);
++}
++
++/* 深色主题下的特殊光效 */
++:root .message-bubble {
++    box-shadow: 
++        0 8px 32px rgba(0, 0, 0, 0.3),
++        inset 0 1px 0 rgba(255, 255, 255, 0.1);
++}
++
++/* 浅色主题下的柔和阴影 */
++body.light-theme .message-bubble {
++    box-shadow: 
++        0 4px 20px rgba(45, 41, 34, 0.08),
++        inset 0 1px 0 rgba(255, 255, 255, 0.7);
++}
+diff --git a/启动Vchat.vbs b/启动Vchat.vbs
+index 013536f..67866f6 100644
+--- a/启动Vchat.vbs
++++ b/启动Vchat.vbs
+@@ -1,24 +1,47 @@
+ Option Explicit
+ 
+-Dim WshShell, commandToRun, projectPath, splashPath
++' --- 自提权代码段：检查并请求管理员权限 ---
++Dim objShell, objFsoCheck
++Set objShell = CreateObject("Shell.Application")
++Set objFsoCheck = CreateObject("Scripting.FileSystemObject")
+ 
+-' 获取脚本所在的目录，假设 .vbs 文件在项目根目录
+-projectPath = CreateObject("Scripting.FileSystemObject").GetParentFolderName(WScript.ScriptFullName)
+-splashPath = """" & projectPath & "\NativeSplash.exe"""
+-' 构建要执行的命令
+-' 我们将直接运行 electron，而不是通过 npm start 或 start.bat，以避免它们的窗口
+-' 确保 electron 在你的 PATH 环境变量中，或者使用 electron 的完整路径
+-' 如果 electron 是作为项目依赖安装的 (node_modules/.bin/electron)，可以使用 npx
+-commandToRun = "cmd /c cd /d """ & projectPath & """ && npx electron ."
++' 通过尝试访问一个需要管理员权限才能操作的目录（如系统目录）来判断当前权限
++' 这里用更通用的方式：利用 WScript.Arguments 传递一个标识参数
++If WScript.Arguments.Named.Exists("elevated") = False Then
++    ' 以管理员身份重新启动自身，并传递 elevated 参数
++    objShell.ShellExecute "wscript.exe", """" & WScript.ScriptFullName & """ /elevated", "", "runas", 1
++    WScript.Quit
++End If
++' --- 自提权代码段结束 ---
+ 
++Dim WshShell, fso, projectPath, splashPath, electronPath, commandToRun
+ 
++Set fso = CreateObject("Scripting.FileSystemObject")
+ Set WshShell = CreateObject("WScript.Shell")
+ 
+-' 先以隐藏窗口方式启动原生启动器
+-WshShell.Run splashPath, 0, False
++' 获取脚本所在目录（假设 .vbs 在项目根目录）
++projectPath = fso.GetParentFolderName(WScript.ScriptFullName)
++
++' NativeSplash.exe 路径
++splashPath = """" & projectPath & "\NativeSplash.exe"""
++
++' 优先使用项目内安装的 electron，找不到再退回 npx
++If fso.FileExists(projectPath & "\node_modules\.bin\electron.cmd") Then
++    electronPath = """" & projectPath & "\node_modules\.bin\electron.cmd"""
++Else
++    electronPath = "npx electron"
++End If
++
++' 构建启动命令：切到项目目录后启动 electron
++commandToRun = "cmd /c cd /d """ & projectPath & """ && " & electronPath & " ."
++
++' 1) 隐藏窗口启动原生启动器
++If fso.FileExists(projectPath & "\NativeSplash.exe") Then
++    WshShell.Run splashPath, 0, False
++End If
+ 
+-' 然后再启动主应用
++' 2) 隐藏窗口启动 electron 应用（0=隐藏窗口，False=不等待）
+ WshShell.Run commandToRun, 0, False
+ 
+ Set WshShell = Nothing
+-WScript.Quit
++Set fso = Nothing
+\ No newline at end of file
